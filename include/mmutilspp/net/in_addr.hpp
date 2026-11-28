@@ -14,6 +14,7 @@
 
 #include <string>
 #include <cstring>
+#include <type_traits>
 
 namespace mmupp {
 namespace net {
@@ -53,7 +54,53 @@ namespace net {
         template <typename T>
         inline T to() const
         {
-            return T{};
+            if constexpr (std::is_same_v<T, ::in_addr>)
+            {
+                return addr_;
+            }
+            else if constexpr (std::is_same_v<T, ::in6_addr>)
+            {
+                // Represent the IPv4 endpoint as an IPv4-mapped IPv6 address
+                // (::ffff:a.b.c.d).  A zeroed address is returned only when the
+                // conversion fails, so the caller can tell the two cases apart.
+                const std::string text = to<std::string>();
+                if (text.empty())
+                {
+                    return ::in6_addr{};
+                }
+
+                const std::string mapped = "::ffff:" + text;
+
+                ::in6_addr addr;
+                if (inet_pton(AF_INET6, mapped.c_str(), &addr) != 1)
+                {
+                    return ::in6_addr{};
+                }
+
+                return addr;
+            }
+            else if constexpr (std::is_same_v<T, std::string>)
+            {
+                char buffer[INET_ADDRSTRLEN];
+                if (inet_ntop(AF_INET, &addr_, buffer, INET_ADDRSTRLEN) == nullptr)
+                {
+                    return std::string{};
+                }
+                return std::string{ buffer };
+            }
+            else if constexpr (std::is_same_v<T, memepp::string>)
+            {
+                char buffer[INET_ADDRSTRLEN];
+                if (inet_ntop(AF_INET, &addr_, buffer, INET_ADDRSTRLEN) == nullptr)
+                {
+                    return memepp::string{};
+                }
+                return memepp::string{ buffer };
+            }
+            else
+            {
+                return T{};
+            }
         }
 
         constexpr const ::in_addr& raw() const noexcept
@@ -64,47 +111,6 @@ namespace net {
         constexpr ::in_addr& raw() noexcept
         {
             return addr_;
-        }
-
-        template <>
-        inline ::in_addr to<::in_addr>() const
-        {
-            return addr_;
-        }
-
-        template <>
-        inline ::in6_addr to<::in6_addr>() const
-        {
-            auto s = to<std::string>();
-            ::in6_addr addr;
-            if (inet_pton(AF_INET6, s.c_str(), &addr) != 1)
-            {
-                return ::in6_addr{};
-            }
-
-            return addr;
-        }
-
-        template <>
-        inline std::string to<std::string>() const
-        {
-            char buffer[INET_ADDRSTRLEN];
-            if (inet_ntop(AF_INET, &addr_, buffer, INET_ADDRSTRLEN) == nullptr)
-            {
-                return std::string{};
-            }
-            return std::string{ buffer };
-        }
-
-        template <>
-        inline memepp::string to<memepp::string>() const
-        {
-            char buffer[INET_ADDRSTRLEN];
-            if (inet_ntop(AF_INET, &addr_, buffer, INET_ADDRSTRLEN) == nullptr)
-            {
-                return memepp::string{};
-            }
-            return memepp::string{ buffer };
         }
 
         static in04_addr from(const ::in_addr& _addr)
@@ -178,35 +184,32 @@ namespace net {
         template <typename T>
         inline T to() const
         {
-            return T{};
-        }
-
-        template <>
-        inline ::in6_addr to<::in6_addr>() const
-        {
-            return addr_;
-        }
-
-        template <>
-        inline std::string to<std::string>() const
-        {
-            char buffer[INET6_ADDRSTRLEN];
-            if (inet_ntop(AF_INET6, &addr_, buffer, INET6_ADDRSTRLEN) == nullptr)
+            if constexpr (std::is_same_v<T, ::in6_addr>)
             {
-                return std::string{};
+                return addr_;
             }
-            return std::string{ buffer };
-        }
-
-        template <>
-        inline memepp::string to<memepp::string>() const
-        {
-            char buffer[INET6_ADDRSTRLEN];
-            if (inet_ntop(AF_INET6, &addr_, buffer, INET6_ADDRSTRLEN) == nullptr)
+            else if constexpr (std::is_same_v<T, std::string>)
             {
-                return memepp::string{};
+                char buffer[INET6_ADDRSTRLEN];
+                if (inet_ntop(AF_INET6, &addr_, buffer, INET6_ADDRSTRLEN) == nullptr)
+                {
+                    return std::string{};
+                }
+                return std::string{ buffer };
             }
-            return memepp::string{ buffer };
+            else if constexpr (std::is_same_v<T, memepp::string>)
+            {
+                char buffer[INET6_ADDRSTRLEN];
+                if (inet_ntop(AF_INET6, &addr_, buffer, INET6_ADDRSTRLEN) == nullptr)
+                {
+                    return memepp::string{};
+                }
+                return memepp::string{ buffer };
+            }
+            else
+            {
+                return T{};
+            }
         }
 
         static in06_addr from(const ::in6_addr& _addr)
@@ -251,7 +254,7 @@ namespace net {
         in_addr()
         : family_(-1)
         {
-            memset(&in6_, 0, sizeof(in6_));
+            memset(&in06_, 0, sizeof(in06_));
         }
 
         in_addr(const ::in_addr& _addr)
@@ -266,11 +269,11 @@ namespace net {
 
         in_addr(const char* _addr)
         {
-            if (inet_pton(AF_INET, _addr, &in04_.raw()) == 1)
+            if (inet_pton(AF_INET, _addr, &in04_) == 1)
             {
                 family_ = AF_INET;
             }
-            else if (inet_pton(AF_INET6, _addr, &in06_.raw()) == 1)
+            else if (inet_pton(AF_INET6, _addr, &in06_) == 1)
             {
                 family_ = AF_INET6;
             }
@@ -309,82 +312,86 @@ namespace net {
         template <typename T>
         inline T to() const
         {
-            return T{};
-        }
-
-        template <>
-        inline ::in_addr to<::in_addr>() const
-        {
-            if (family_ == AF_INET)
+            if constexpr (std::is_same_v<T, ::in_addr>)
             {
-                return in04_;
-            }
-            return ::in_addr{};
-        }
-
-        template <>
-        inline ::in6_addr to<::in6_addr>() const
-        {
-            if (family_ == AF_INET6)
-            {
-                return in06_;
-            }
-            else if (family_ == AF_INET)
-            {
-                auto s = to<std::string>();
-                ::in6_addr addr;
-                if (inet_pton(AF_INET6, s.c_str(), &addr) != 1)
+                if (family_ == AF_INET)
                 {
-                    return ::in6_addr{};
+                    return in04_;
                 }
+                return ::in_addr{};
+            }
+            else if constexpr (std::is_same_v<T, ::in6_addr>)
+            {
+                if (family_ == AF_INET6)
+                {
+                    return in06_;
+                }
+                else if (family_ == AF_INET)
+                {
+                    // Represent the IPv4 endpoint as an IPv4-mapped IPv6 address
+                    // (::ffff:a.b.c.d).  Zero is returned only on failure.
+                    const std::string text = to<std::string>();
+                    if (text.empty())
+                    {
+                        return ::in6_addr{};
+                    }
 
-                return addr;
-            }
-            return ::in6_addr{};
-        }
+                    const std::string mapped = "::ffff:" + text;
 
-        template <>
-        inline std::string to<std::string>() const
-        {
-            if (family_ == AF_INET)
-            {
-                char buffer[INET_ADDRSTRLEN];
-                if (inet_ntop(AF_INET, &in04_.raw(), buffer, INET_ADDRSTRLEN) != nullptr)
-                {
-                    return std::string{ buffer };
-                }
-            }
-            else if (family_ == AF_INET6)
-            {
-                char buffer[INET6_ADDRSTRLEN];
-                if (inet_ntop(AF_INET6, &in06_.raw(), buffer, INET6_ADDRSTRLEN) != nullptr)
-                {
-                    return std::string{ buffer };
-                }
-            }
-            return std::string{};
-        }
+                    ::in6_addr addr;
+                    if (inet_pton(AF_INET6, mapped.c_str(), &addr) != 1)
+                    {
+                        return ::in6_addr{};
+                    }
 
-        template <>
-        inline memepp::string to<memepp::string>() const
-        {
-            if (family_ == AF_INET)
-            {
-                char buffer[INET_ADDRSTRLEN];
-                if (inet_ntop(AF_INET, &in04_.raw(), buffer, INET_ADDRSTRLEN) != nullptr)
-                {
-                    return memepp::string{ buffer };
+                    return addr;
                 }
+                return ::in6_addr{};
             }
-            else if (family_ == AF_INET6)
+            else if constexpr (std::is_same_v<T, std::string>)
             {
-                char buffer[INET6_ADDRSTRLEN];
-                if (inet_ntop(AF_INET6, &in06_.raw(), buffer, INET6_ADDRSTRLEN) != nullptr)
+                if (family_ == AF_INET)
                 {
-                    return memepp::string{ buffer };
+                    char buffer[INET_ADDRSTRLEN];
+                    if (inet_ntop(AF_INET, &in04_, buffer, INET_ADDRSTRLEN) != nullptr)
+                    {
+                        return std::string{ buffer };
+                    }
                 }
+                else if (family_ == AF_INET6)
+                {
+                    char buffer[INET6_ADDRSTRLEN];
+                    if (inet_ntop(AF_INET6, &in06_, buffer, INET6_ADDRSTRLEN) != nullptr)
+                    {
+                        return std::string{ buffer };
+                    }
+                }
+                return std::string{};
             }
-            return memepp::string{};
+            else if constexpr (std::is_same_v<T, memepp::string>)
+            {
+                if (family_ == AF_INET)
+                {
+                    char buffer[INET_ADDRSTRLEN];
+                    if (inet_ntop(AF_INET, &in04_, buffer, INET_ADDRSTRLEN) != nullptr)
+                    {
+                        return memepp::string{ buffer };
+                    }
+                }
+                else if (family_ == AF_INET6)
+                {
+                    char buffer[INET6_ADDRSTRLEN];
+                    if (inet_ntop(AF_INET6, &in06_, buffer, INET6_ADDRSTRLEN) != nullptr)
+                    {
+                        return memepp::string{ buffer };
+                    }
+                }
+                return memepp::string{};
+            }
+            else
+            {
+                return T{};
+            }
         }
 
         static in_addr from(const ::in_addr& _addr)
@@ -406,11 +413,11 @@ namespace net {
         static in_addr from(const char* _addr)
         {
             in_addr addr;
-            if (inet_pton(AF_INET, _addr, &addr.in04_.raw()) == 1)
+            if (inet_pton(AF_INET, _addr, &addr.in04_) == 1)
             {
                 addr.family_ = AF_INET;
             }
-            else if (inet_pton(AF_INET6, _addr, &addr.in06_.raw()) == 1)
+            else if (inet_pton(AF_INET6, _addr, &addr.in06_) == 1)
             {
                 addr.family_ = AF_INET6;
             }
