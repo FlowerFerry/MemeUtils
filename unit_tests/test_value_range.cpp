@@ -260,13 +260,291 @@ TEST_CASE("value_range operator* with one negative range", "[value_range]") {
     CHECK(c.max() == -2);
 }
 
-TEST_CASE("value_range operator/ across zero", "[value_range]") {
+TEST_CASE("value_range operator* saturates when the full extent is scaled", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+    value_range<int> b(2, 2);
+    auto c = a * b;
+    // Every corner overflows; wrapping would report [-2, 0].
+    CHECK(c.min() == std::numeric_limits<int>::min());
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range operator* saturates both bounds when the product is huge", "[value_range]") {
+    value_range<int> a(100000, 200000);
+    value_range<int> b(100000, 200000);
+    auto c = a * b;
+    // 1e5*1e5 = 1e10 leaves the representable range entirely.
+    CHECK(c.min() == std::numeric_limits<int>::max());
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range operator* saturates only the corner that overflows", "[value_range]") {
+    value_range<int> a(1, 2);
+    value_range<int> b(1073741824, 1073741824);   // 2^30
+    auto c = a * b;
+    CHECK(c.min() == 1073741824);                 // 1 * 2^30 fits
+    CHECK(c.max() == std::numeric_limits<int>::max());   // 2 * 2^30 does not
+}
+
+TEST_CASE("value_range operator* keeps values that only just fit", "[value_range]") {
+    value_range<int> a(-46340, 46340);
+    value_range<int> b(46340, 46341);
+    auto c = a * b;
+    // 46341^2 = 2147488281 would overflow, but every corner product here fits:
+    // 46340*46341 = 2147441940 and -(46340*46341) = -2147441940.
+    CHECK(c.min() == -2147441940);
+    CHECK(c.max() == 2147441940);
+}
+
+TEST_CASE("value_range operator* by -1 saturates the positive side", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+    value_range<int> b(-1, -1);
+    auto c = a * b;
+    // INT_MIN * -1 = 2^31 is not representable.
+    CHECK(c.min() == -std::numeric_limits<int>::max());
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range operator* keeps INT_MIN * 1 exact", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::min(), std::numeric_limits<int>::min());
+    value_range<int> b(1, 1);
+    auto c = a * b;
+    CHECK(c.min() == std::numeric_limits<int>::min());
+    CHECK(c.max() == std::numeric_limits<int>::min());
+}
+
+TEST_CASE("value_range unsigned operator* saturates at the top", "[value_range]") {
+    value_range<unsigned> a(65536u, 65536u);
+    value_range<unsigned> b(65536u, 65536u);
+    auto c = a * b;
+    // 65536^2 = 2^32 does not fit in a 32-bit unsigned type.
+    CHECK(c.min() == std::numeric_limits<unsigned>::max());
+    CHECK(c.max() == std::numeric_limits<unsigned>::max());
+}
+
+TEST_CASE("value_range long long operator* saturates at the 64-bit boundary", "[value_range]") {
+    const long long lmax = std::numeric_limits<long long>::max();
+    const long long lmin = std::numeric_limits<long long>::min();
+
+    // floor(sqrt(2^63)) = 3037000499: the largest square that still fits.
+    auto fits = value_range<long long>(3037000499LL, 3037000499LL)
+              * value_range<long long>(3037000499LL, 3037000499LL);
+    CHECK(fits.min() == 9223372030926249001LL);
+
+    auto over = value_range<long long>(3037000500LL, 3037000500LL)
+              * value_range<long long>(3037000500LL, 3037000500LL);
+    CHECK(over.min() == lmax);
+
+    auto negated = value_range<long long>(lmin, lmin) * value_range<long long>(-1LL, -1LL);
+    CHECK(negated.min() == lmax);
+
+    auto identity = value_range<long long>(lmin, lmin) * value_range<long long>(1LL, 1LL);
+    CHECK(identity.min() == lmin);
+}
+
+TEST_CASE("value_range long long operator+ and operator- saturate", "[value_range]") {
+    const long long lmax = std::numeric_limits<long long>::max();
+    const long long lmin = std::numeric_limits<long long>::min();
+
+    auto up = value_range<long long>(lmax - 1, lmax) + value_range<long long>(1LL, 2LL);
+    CHECK(up.min() == lmax);
+    CHECK(up.max() == lmax);
+
+    auto down = value_range<long long>(lmin, lmin + 1) - value_range<long long>(1LL, 2LL);
+    CHECK(down.min() == lmin);
+    CHECK(down.max() == lmin);
+}
+
+TEST_CASE("value_range unsigned long long operator* saturates", "[value_range]") {
+    const unsigned long long umax = std::numeric_limits<unsigned long long>::max();
+    auto r = value_range<unsigned long long>(1ull << 32, 1ull << 32)
+           * value_range<unsigned long long>(1ull << 32, 1ull << 32);
+    CHECK(r.min() == umax);
+    CHECK(r.max() == umax);
+}
+
+TEST_CASE("value_range try_multiply reports whether the result is exact", "[value_range]") {
+    value_range<int> r;
+
+    value_range<int> a(2, 4);
+    value_range<int> b(3, 5);
+    CHECK(try_multiply(a, b, r));
+    CHECK(r.min() == 6);
+    CHECK(r.max() == 20);
+
+    value_range<int> big(100000, 200000);
+    CHECK_FALSE(try_multiply(big, big, r));
+    CHECK(r.min() == std::numeric_limits<int>::max());
+    CHECK(r.max() == std::numeric_limits<int>::max());
+
+    // One clamped corner is enough to report a non-exact result.
+    value_range<int> one(1, 2);
+    value_range<int> half(1073741824, 1073741824);
+    CHECK_FALSE(try_multiply(one, half, r));
+    CHECK(r.min() == 1073741824);
+    CHECK(r.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range try_add and try_subtract report whether the result is exact", "[value_range]") {
+    value_range<int> r;
+    const int imax = std::numeric_limits<int>::max();
+    const int imin = std::numeric_limits<int>::min();
+
+    CHECK(try_add(value_range<int>(1, 5), value_range<int>(2, 3), r));
+    CHECK(r.min() == 3);
+    CHECK(r.max() == 8);
+
+    CHECK(try_subtract(value_range<int>(1, 5), value_range<int>(1, 5), r));
+    CHECK(r.min() == -4);
+    CHECK(r.max() == 4);
+
+    value_range<int> top(imax - 5, imax);
+    CHECK_FALSE(try_add(top, value_range<int>(1, 2), r));
+    CHECK(r.max() == imax);
+
+    value_range<int> bottom(imin, imin + 5);
+    CHECK_FALSE(try_subtract(bottom, value_range<int>(1, 2), r));
+    CHECK(r.min() == imin);
+}
+
+TEST_CASE("value_range try_multiply tolerates an aliased result", "[value_range]") {
+    value_range<int> a(2, 4);
+    value_range<int> b(3, 5);
+    CHECK(try_multiply(a, b, a));
+    CHECK(a.min() == 6);
+    CHECK(a.max() == 20);
+}
+
+TEST_CASE("value_range try_multiply on double never reports a clamp", "[value_range]") {
+    value_range<double> r;
+    value_range<double> huge(1e300, 1e300);
+    CHECK(try_multiply(huge, huge, r));          // overflows to inf, which is not a clamp
+    CHECK(r.min() == std::numeric_limits<double>::infinity());
+}
+
+TEST_CASE("value_range operator/ across zero covers the whole numerator", "[value_range]") {
     value_range<int> a(-10, 10);
     value_range<int> b(-2, 2);
     auto c = a / b;
-    // corners: -10/-2=5, 10/-2=-5, -10/2=-5, 10/2=5
-    CHECK(c.min() == -5);
-    CHECK(c.max() == 5);
+    // The divisor range contains +/-1, so 10/1 = 10 belongs to the result.
+    // Evaluating only the +/-2 corners would drop it and report [-5, 5].
+    CHECK(c.min() == -10);
+    CHECK(c.max() == 10);
+}
+
+TEST_CASE("value_range operator/ with a zero lower divisor bound", "[value_range]") {
+    value_range<int> a(10, 20);
+    value_range<int> b(0, 2);   // 10/0 used to trap the process here
+    auto c = a / b;
+    // Divisor set is {1, 2}: 10/1=10, 20/1=20, 10/2=5, 20/2=10
+    CHECK(c.min() == 5);
+    CHECK(c.max() == 20);
+}
+
+TEST_CASE("value_range operator/ with an inverted zero divisor bound auto-swaps", "[value_range]") {
+    value_range<int> a(10, 20);
+    value_range<int> b(2, 0);   // the constructor normalises this to [0, 2]
+    CHECK(b.min() == 0);
+    CHECK(b.max() == 2);
+    auto c = a / b;
+    CHECK(c.min() == 5);
+    CHECK(c.max() == 20);
+}
+
+TEST_CASE("value_range operator/ with a zero upper divisor bound", "[value_range]") {
+    value_range<int> a(10, 20);
+    value_range<int> b(-2, 0);  // 10/0 used to trap the process here
+    auto c = a / b;
+    // Divisor set is {-2, -1}: 10/-2=-5, 20/-2=-10, 10/-1=-10, 20/-1=-20
+    CHECK(c.min() == -20);
+    CHECK(c.max() == -5);
+}
+
+TEST_CASE("value_range operator/ by [0, INT_MAX] stays finite", "[value_range]") {
+    value_range<int> d;
+    d.set_min(0);               // [0, INT_MAX]
+    value_range<int> a(10, 20);
+    auto c = a / d;
+    // Divisor set is {1, INT_MAX}: 10/1=10, 20/1=20, x/INT_MAX=0
+    CHECK(c.min() == 0);
+    CHECK(c.max() == 20);
+}
+
+TEST_CASE("value_range operator/ by [-1, -1] saturates instead of overflowing", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+    value_range<int> b(-1, -1);
+    auto c = a / b;
+    // INT_MIN / -1 does not fit in int and traps like a division by zero.
+    CHECK(c.min() == -std::numeric_limits<int>::max());
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range operator/ chained after an invalid divisor stays safe", "[value_range]") {
+    value_range<int> a(10, 20);
+    value_range<int> zero;
+    value_range<int> minus_one(-1, -1);
+    auto c = (a / zero) / minus_one;   // (a) yields the full extent, then /-1
+    CHECK(c.min() == -std::numeric_limits<int>::max());
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range double operator/ by [0.0, 2.0] is unbounded above", "[value_range]") {
+    value_range<double> a(10.0, 20.0);
+    value_range<double> b(0.0, 2.0);
+    auto c = a / b;
+    // Divisor (0, 2]: the quotient grows without bound as the divisor shrinks.
+    CHECK(c.min() == Catch::Approx(5.0));
+    CHECK(c.max() == std::numeric_limits<double>::max());
+}
+
+TEST_CASE("value_range double operator/ by [0.0, 2.0] with a negative numerator", "[value_range]") {
+    value_range<double> a(-20.0, -10.0);
+    value_range<double> b(0.0, 2.0);
+    auto c = a / b;
+    CHECK(c.min() == std::numeric_limits<double>::lowest());
+    CHECK(c.max() == Catch::Approx(-5.0));
+}
+
+TEST_CASE("value_range double operator/ by [-2.0, 0.0] is unbounded below", "[value_range]") {
+    value_range<double> a(10.0, 20.0);
+    value_range<double> b(-2.0, 0.0);
+    auto c = a / b;
+    CHECK(c.min() == std::numeric_limits<double>::lowest());
+    CHECK(c.max() == Catch::Approx(-5.0));
+}
+
+TEST_CASE("value_range double operator/ by [-2.0, 0.0] with a negative numerator", "[value_range]") {
+    value_range<double> a(-20.0, -10.0);
+    value_range<double> b(-2.0, 0.0);
+    auto c = a / b;
+    CHECK(c.min() == Catch::Approx(5.0));
+    CHECK(c.max() == std::numeric_limits<double>::max());
+}
+
+TEST_CASE("value_range double operator/ by [0.0, 2.0] with a sign change covers the whole line", "[value_range]") {
+    value_range<double> a(-10.0, 10.0);
+    value_range<double> b(0.0, 2.0);
+    auto c = a / b;
+    CHECK(c.min() == std::numeric_limits<double>::lowest());
+    CHECK(c.max() == std::numeric_limits<double>::max());
+}
+
+TEST_CASE("value_range double operator/ by [-2.0, 2.0] covers the whole line", "[value_range]") {
+    value_range<double> a(10.0, 20.0);
+    value_range<double> b(-2.0, 2.0);
+    auto c = a / b;
+    // Zero strictly inside the divisor splits the result into two rays.
+    CHECK(c.min() == std::numeric_limits<double>::lowest());
+    CHECK(c.max() == std::numeric_limits<double>::max());
+}
+
+TEST_CASE("value_range double operator/ by an invalid range starts at lowest", "[value_range]") {
+    value_range<double> a(10.0, 20.0);
+    value_range<double> b;
+    auto c = a / b;
+    // numeric_limits<double>::min() is the smallest positive value, not lowest().
+    CHECK(c.min() == std::numeric_limits<double>::lowest());
+    CHECK(c.max() == std::numeric_limits<double>::max());
 }
 
 TEST_CASE("value_range operator+ with negative ranges", "[value_range]") {
@@ -275,6 +553,68 @@ TEST_CASE("value_range operator+ with negative ranges", "[value_range]") {
     auto c = a + b;
     CHECK(c.min() == -8);
     CHECK(c.max() == 1);
+}
+
+TEST_CASE("value_range operator+ saturates at the top", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::max() - 5, std::numeric_limits<int>::max());
+    value_range<int> b(1, 2);
+    auto c = a + b;
+    // Wrapping used to report max = -2147483643.
+    CHECK(c.min() == std::numeric_limits<int>::max() - 4);
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range operator+ saturates at the bottom", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::min(), std::numeric_limits<int>::min() + 5);
+    value_range<int> b(-2, -1);
+    auto c = a + b;
+    CHECK(c.min() == std::numeric_limits<int>::min());
+    CHECK(c.max() == std::numeric_limits<int>::min() + 4);
+}
+
+TEST_CASE("value_range operator+ keeps exact bounds at the limits", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::max() - 1, std::numeric_limits<int>::max() - 1);
+    value_range<int> b(1, 1);
+    auto c = a + b;
+    CHECK(c.min() == std::numeric_limits<int>::max());
+    CHECK(c.max() == std::numeric_limits<int>::max());
+
+    value_range<int> d(std::numeric_limits<int>::min() + 1, std::numeric_limits<int>::min() + 1);
+    value_range<int> e(-1, -1);
+    auto f = d + e;
+    CHECK(f.min() == std::numeric_limits<int>::min());
+    CHECK(f.max() == std::numeric_limits<int>::min());
+}
+
+TEST_CASE("value_range operator- saturates at the bottom", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::min(), std::numeric_limits<int>::min() + 5);
+    value_range<int> b(1, 2);
+    auto c = a - b;
+    // Wrapping used to report min = -2147483644.
+    CHECK(c.min() == std::numeric_limits<int>::min());
+    CHECK(c.max() == std::numeric_limits<int>::min() + 4);
+}
+
+TEST_CASE("value_range operator- saturates at the top", "[value_range]") {
+    value_range<int> a(std::numeric_limits<int>::max() - 5, std::numeric_limits<int>::max());
+    value_range<int> b(-2, -1);
+    auto c = a - b;
+    CHECK(c.min() == std::numeric_limits<int>::max() - 4);
+    CHECK(c.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range unsigned operator+ and operator- saturate", "[value_range]") {
+    value_range<unsigned> a(std::numeric_limits<unsigned>::max() - 1, std::numeric_limits<unsigned>::max());
+    value_range<unsigned> b(1u, 1u);
+    auto sum = a + b;
+    CHECK(sum.min() == std::numeric_limits<unsigned>::max());
+    CHECK(sum.max() == std::numeric_limits<unsigned>::max());
+
+    value_range<unsigned> d(0u, 1u);
+    value_range<unsigned> e(1u, 1u);
+    auto diff = d - e;
+    CHECK(diff.min() == 0u);
+    CHECK(diff.max() == 0u);
 }
 
 TEST_CASE("value_range operator- with negative ranges", "[value_range]") {
