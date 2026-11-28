@@ -3,6 +3,13 @@
 #define MMUPP_NET_IN_ADDR_HPP_INCLUDED
 
 #include <mego/predef/os/linux.h>
+#include <mego/predef/os/windows.h>
+#if MG_OS__WIN_AVAIL
+// winsock2.h must be included before windows.h, and windows_simplify.h below
+// pulls windows.h in, so the socket headers have to come first.
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#endif
 #include <mego/util/os/windows/windows_simplify.h>
 #if MG_OS__LINUX_AVAIL
 #  include <netinet/in.h>
