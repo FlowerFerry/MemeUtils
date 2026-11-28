@@ -10,8 +10,11 @@
 
 #if MG_OS__LINUX_AVAIL
 #include <fcntl.h>
+#include <scsi/scsi.h>
 #include <scsi/sg.h>
+#include <string.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
 #endif // !MG_OS__LINUX_AVAIL
 
 #ifdef __cplusplus
@@ -93,11 +96,6 @@ MG_CAPI_INLINE mmstrstk_t mmuhw_get_disk_serial_number(const char* _disk_path, s
     }
     reply_len = index_ptr - reply_ptr;
     index_ptr = reply_ptr;
-    if (reply_len > MAX_RAID_SERIAL_LEN)
-    {
-        index_ptr += reply_len - MAX_RAID_SERIAL_LEN;
-        reply_len  = MAX_RAID_SERIAL_LEN;
-    }
 
     MemeStringStack_initByU8bytes(&s, MMSTR__OBJ_SIZE, index_ptr, reply_len);
 #else

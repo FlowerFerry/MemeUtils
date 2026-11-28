@@ -37,6 +37,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc g++
       - name: Configure
         run: cmake -B build -S unit_tests -DCMAKE_BUILD_TYPE=Release
+      - name: Compile-check Linux-only headers
+        # These headers hide their Linux branch behind MG_OS__LINUX_AVAIL, so the
+        # normal build never compiles it. Runs after Configure because the
+        # MemeString headers are fetched into unit_tests/deps by CMake.
+        run: |
+          set -e
+          INC="-Iinclude -Iunit_tests/deps/MemeString/include"
+          gcc -std=c11   -fsyntax-only $INC -x c   test/compile_check/serial_number.c
+          g++ -std=c++17 -fsyntax-only $INC -x c++ test/compile_check/serial_number.c
       - name: Build
         run: cmake --build build
       - name: Test
