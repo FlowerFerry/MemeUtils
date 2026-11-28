@@ -36,6 +36,14 @@ bool try_add(const value_range<T>& a, const value_range<T>& b, value_range<T>& r
 template <typename T>
 bool try_subtract(const value_range<T>& a, const value_range<T>& b, value_range<T>& result) noexcept;
 
+// Same contract as the three above, with one difference: a false return means the
+// result must not be treated as an exact answer. That happens when the divisor
+// range contains zero, in which case the result is a whole-line or half-line
+// enclosure of a set that is unbounded or empty, or when a corner clamped on
+// INT_MIN / -1.
+template <typename T>
+bool try_divide(const value_range<T>& a, const value_range<T>& b, value_range<T>& result) noexcept;
+
 template <typename T>
 class value_range {
 public:
@@ -106,6 +114,10 @@ public:
 
     constexpr void reset() noexcept { min_ = 0; max_ = 0; }
 
+    // Declared explicitly so the implicit copy constructor is not deprecated by
+    // the user-provided copy assignment below.
+    value_range(const value_range<T>& range) = default;
+
     value_range<T>& operator=(const value_range<T>& range) noexcept { 
         min_ = range.min(); 
         max_ = range.max(); 
@@ -128,7 +140,8 @@ public:
     // inside it, but the magnitude of an out-of-range result is lost:
     // value_range<int>(100000, 200000) squared reports [INT_MAX, INT_MAX]
     // while the true product is 1e10 .. 4e10. Use try_multiply / try_add /
-    // try_subtract when the caller has to know that a clamp happened.
+    // try_subtract / try_divide when the caller has to know that a clamp or an
+    // unbounded answer happened.
     value_range<T> operator+(const value_range<T>& range) const noexcept { 
         T lo = T(0);
         T hi = T(0);
@@ -153,11 +166,33 @@ public:
                               (std::max)({c[0], c[1], c[2], c[3]}));
     }
     value_range<T> operator/(const value_range<T>& range) const noexcept { 
+        value_range<T> result;
+        divide(range, result);
+        return result;
+    }
+
+private:
+    template <typename U>
+    friend bool try_multiply(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
+    template <typename U>
+    friend bool try_add(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
+    template <typename U>
+    friend bool try_subtract(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
+    template <typename U>
+    friend bool try_divide(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
+
+    // Implementation of operator/ and try_divide. Returns false when the result
+    // must not be treated as an exact answer: the divisor range contains zero, so
+    // the result is an enclosure of a set that is unbounded or empty, or a corner
+    // clamped because of INT_MIN / -1.
+    bool divide(const value_range<T>& range, value_range<T>& result) const noexcept {
         // Interval division is only defined for a divisor range that does not
         // contain zero: a zero bound would be evaluated as a corner and trap the
         // process (integer division by zero, or INT_MIN / -1 overflow).
-        if (range.invalid())
-            return whole();
+        if (range.invalid()) {
+            result = whole();
+            return false;
+        }
 
         if (range.min() <= T(0) && range.max() >= T(0)) {
             if constexpr (std::is_integral_v<T>) {
@@ -174,17 +209,25 @@ public:
                 }
                 if (range.min() <= T(1) && range.max() >= T(1)) denom[n++] = T(1);
 
-                if (n == 0) return whole();
+                if (n == 0) {
+                    result = whole();
+                    return false;
+                }
 
-                T lo = divided(min(), denom[0]);
-                T hi = lo;
+                T lo = T(0);
+                T hi = T(0);
+                divided(min(), denom[0], lo);
+                hi = lo;
                 for (int i = 0; i < n; ++i) {
-                    T q1 = divided(min(), denom[i]);
-                    T q2 = divided(max(), denom[i]);
+                    T q1 = T(0);
+                    T q2 = T(0);
+                    divided(min(), denom[i], q1);
+                    divided(max(), denom[i], q2);
                     lo = (std::min)(lo, (std::min)(q1, q2));
                     hi = (std::max)(hi, (std::max)(q1, q2));
                 }
-                return value_range<T>(lo, hi);
+                result = value_range<T>(lo, hi);
+                return false;
             } else {
                 // For a continuous type a divisor approaching zero makes the
                 // quotient unbounded: the missing bound is clamped to the widest
@@ -193,34 +236,33 @@ public:
                 const T lo_limit = std::numeric_limits<T>::lowest();
                 const T hi_limit = std::numeric_limits<T>::max();
 
-                if (range.min() != T(0) && range.max() != T(0))
-                    return whole();
-
-                if (range.min() == T(0)) {
-                    if (max() < T(0)) return value_range<T>(lo_limit, max() / range.max());
-                    if (min() < T(0)) return value_range<T>(lo_limit, hi_limit);
-                    return value_range<T>(min() / range.max(), hi_limit);
+                if (range.min() != T(0) && range.max() != T(0)) {
+                    result = whole();
+                } else if (range.min() == T(0)) {
+                    if (max() < T(0))       result = value_range<T>(lo_limit, max() / range.max());
+                    else if (min() < T(0))  result = value_range<T>(lo_limit, hi_limit);
+                    else                    result = value_range<T>(min() / range.max(), hi_limit);
+                } else {
+                    if (max() < T(0))       result = value_range<T>(max() / range.min(), hi_limit);
+                    else if (min() < T(0))  result = value_range<T>(lo_limit, hi_limit);
+                    else                    result = value_range<T>(lo_limit, min() / range.min());
                 }
-
-                if (max() < T(0)) return value_range<T>(max() / range.min(), hi_limit);
-                if (min() < T(0)) return value_range<T>(lo_limit, hi_limit);
-                return value_range<T>(lo_limit, min() / range.min());
+                return false;
             }
         }
 
-        auto minv = (std::min)({divided(min(), range.min()), divided(max(), range.min()), divided(min(), range.max()), divided(max(), range.max())});
-        auto maxv = (std::max)({divided(min(), range.min()), divided(max(), range.min()), divided(min(), range.max()), divided(max(), range.max())});
-
-        return value_range<T>(minv, maxv);
+        T c0 = T(0);
+        T c1 = T(0);
+        T c2 = T(0);
+        T c3 = T(0);
+        bool exact = divided(min(), range.min(), c0);
+        exact = divided(max(), range.min(), c1) && exact;
+        exact = divided(min(), range.max(), c2) && exact;
+        exact = divided(max(), range.max(), c3) && exact;
+        result = value_range<T>((std::min)({c0, c1, c2, c3}),
+                                (std::max)({c0, c1, c2, c3}));
+        return exact;
     }
-
-private:
-    template <typename U>
-    friend bool try_multiply(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
-    template <typename U>
-    friend bool try_add(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
-    template <typename U>
-    friend bool try_subtract(const value_range<U>&, const value_range<U>&, value_range<U>&) noexcept;
 
     // Widest representable range, used when the true result cannot be expressed.
     static value_range<T> whole() noexcept {
@@ -230,13 +272,17 @@ private:
             return value_range<T>(std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
     }
 
-    // Integer division that saturates instead of trapping on INT_MIN / -1.
-    static T divided(T numerator, T denominator) noexcept {
+    // Division that saturates instead of trapping on INT_MIN / -1.
+    // Returns false when the quotient had to be clamped; floats never clamp.
+    static bool divided(T numerator, T denominator, T& out) noexcept {
         if constexpr (std::is_signed_v<T>) {
-            if (denominator == T(-1) && numerator == std::numeric_limits<T>::min())
-                return std::numeric_limits<T>::max();
+            if (denominator == T(-1) && numerator == std::numeric_limits<T>::min()) {
+                out = std::numeric_limits<T>::max();
+                return false;
+            }
         }
-        return numerator / denominator;
+        out = static_cast<T>(numerator / denominator);
+        return true;
     }
 
     // Multiplication that saturates instead of wrapping on integer overflow.
@@ -421,6 +467,12 @@ bool try_subtract(const value_range<T>& a, const value_range<T>& b,
     exact = value_range<T>::subtracted(a.max(), b.min(), hi) && exact;
     result = value_range<T>(lo, hi);
     return exact;
+}
+
+template <typename T>
+bool try_divide(const value_range<T>& a, const value_range<T>& b,
+                value_range<T>& result) noexcept {
+    return a.divide(b, result);
 }
 
 }

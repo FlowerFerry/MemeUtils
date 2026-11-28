@@ -215,6 +215,10 @@ inline loop_guard_result do_guard(std::string_view formula,
         // ── repeat { body } until (COND) ────────────────────────────────────
         if (sym == "repeat")
         {
+            // Remember where the body starts (just past `repeat`) so that nested
+            // loops inside the body can be scanned after the until clause is done.
+            std::size_t body_start = sc.pos();
+
             // Scan forward from current position to find `until` at depth 0.
             std::size_t until_pos = sc.find_keyword_at_depth0("until");
             if (until_pos == std::string_view::npos) continue;
@@ -234,7 +238,9 @@ inline loop_guard_result do_guard(std::string_view formula,
             splices.push_back({rparen,
                 ") or ((" + gvar + " := " + gvar + " + 1) >= " + max_s + ")"});
 
-            sc.seek(rparen + 1);
+            // Resume at the body instead of past the until clause, so nested loops
+            // are guarded as well.  `until` is then read as a plain identifier.
+            sc.seek(body_start);
             ++loop_count;
             continue;
         }

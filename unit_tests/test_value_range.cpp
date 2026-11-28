@@ -422,6 +422,61 @@ TEST_CASE("value_range try_multiply on double never reports a clamp", "[value_ra
     CHECK(r.min() == std::numeric_limits<double>::infinity());
 }
 
+TEST_CASE("value_range try_divide reports an unusable answer", "[value_range]") {
+    value_range<int> r;
+
+    // Divisor free of zero, no INT_MIN / -1: exact.
+    CHECK(try_divide(value_range<int>(10, 20), value_range<int>(2, 4), r));
+    CHECK(r.min() == 2);
+    CHECK(r.max() == 10);
+
+    // A divisor that contains zero makes the answer an enclosure, not a value.
+    CHECK_FALSE(try_divide(value_range<int>(10, 20), value_range<int>(0, 2), r));
+    CHECK(r.min() == 5);
+    CHECK(r.max() == 20);
+
+    CHECK_FALSE(try_divide(value_range<int>(10, 20), value_range<int>(-2, 0), r));
+    CHECK(r.min() == -20);
+    CHECK(r.max() == -5);
+
+    CHECK_FALSE(try_divide(value_range<int>(10, 20), value_range<int>(-2, 2), r));
+    CHECK(r.min() == -20);
+    CHECK(r.max() == 20);
+
+    CHECK_FALSE(try_divide(value_range<int>(10, 20), value_range<int>(), r));
+    CHECK(r.min() == std::numeric_limits<int>::min());
+    CHECK(r.max() == std::numeric_limits<int>::max());
+}
+
+TEST_CASE("value_range try_divide reports a clamped INT_MIN / -1", "[value_range]") {
+    const int imin = std::numeric_limits<int>::min();
+
+    // The divisor here holds no zero, so only the clamp can make it inexact.
+    value_range<int> r;
+    CHECK_FALSE(try_divide(value_range<int>(imin, imin), value_range<int>(-1, -1), r));
+    CHECK(r.min() == std::numeric_limits<int>::max());
+
+    auto op = value_range<int>(imin, imin) / value_range<int>(-1, -1);
+    CHECK(op.min() == r.min());
+}
+
+TEST_CASE("value_range double try_divide reports a zero-containing divisor", "[value_range]") {
+    value_range<double> r;
+    value_range<double> a(10.0, 20.0);
+
+    CHECK(try_divide(a, value_range<double>(2.0, 4.0), r));
+    CHECK(r.min() == Catch::Approx(2.5));
+    CHECK(r.max() == Catch::Approx(10.0));
+
+    CHECK_FALSE(try_divide(a, value_range<double>(0.0, 2.0), r));
+    CHECK(r.min() == Catch::Approx(5.0));
+    CHECK(r.max() == std::numeric_limits<double>::max());
+
+    CHECK_FALSE(try_divide(a, value_range<double>(-2.0, 2.0), r));
+    CHECK(r.min() == std::numeric_limits<double>::lowest());
+    CHECK(r.max() == std::numeric_limits<double>::max());
+}
+
 TEST_CASE("value_range operator/ across zero covers the whole numerator", "[value_range]") {
     value_range<int> a(-10, 10);
     value_range<int> b(-2, 2);

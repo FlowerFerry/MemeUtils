@@ -11,4 +11,4 @@
 ## mmutilspp
 使用C++实现的一些小工具库
 
-- numeric/value_range : 数值区间。整数运算溢出时饱和到边界，结果仍是包络，但会丢失越界数量级
+- numeric/value_range : 数值区间。整数运算溢出时饱和到边界，结果仍是包络，但会丢失越界数量级；需要知道是否被夹过、或除法答案是否可用时，改用 try_add / try_subtract / try_multiply / try_divide

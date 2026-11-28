@@ -144,6 +144,55 @@ TEST_CASE("repeat-until with max_iterations parameter", "[loop_guard]")
     CHECK(contains(r.formula, ">= 200"));
 }
 
+TEST_CASE("repeat body: nested while loop is guarded too", "[loop_guard]")
+{
+    auto r = guard_formula_loops(
+        "repeat { while (1) { x := x + 1; } } until (x > 10)", 5);
+    CHECK(r.loop_count == 2);
+    // repeat appears first, so it owns guard 0; the body while owns guard 1.
+    CHECK(contains(r.formula, "mmutils_loop_guard_0__ + 1) >= 5"));
+    CHECK(contains(r.formula, "mmutils_loop_guard_1__ + 1) <= 5) and (1)"));
+    // The unguarded form must be gone.
+    CHECK(!contains(r.formula, "while (1) {"));
+}
+
+TEST_CASE("repeat body: nested for loop is guarded too", "[loop_guard]")
+{
+    auto r = guard_formula_loops(
+        "repeat { for (var i := 0; i < 10; i += 1) { x := x + 1; } } until (x > 10)", 5);
+    CHECK(r.loop_count == 2);
+    CHECK(contains(r.formula, "mmutils_loop_guard_1__ + 1) <= 5) and (i < 10)"));
+}
+
+TEST_CASE("repeat body: nested repeat guards its own until", "[loop_guard]")
+{
+    auto r = guard_formula_loops(
+        "repeat { repeat { x := x + 1; } until (y > 1) } until (x > 10)", 5);
+    CHECK(r.loop_count == 2);
+    // Inner until carries guard 1, outer until carries guard 0.
+    CHECK(contains(r.formula, "until ((y > 1) or ((mmutils_loop_guard_1__"));
+    CHECK(contains(r.formula, "until ((x > 10) or ((mmutils_loop_guard_0__"));
+}
+
+TEST_CASE("repeat body: sibling repeats are not double-guarded", "[loop_guard]")
+{
+    auto r = guard_formula_loops(
+        "repeat { x := 1; } until (a > 1) repeat { y := 2; } until (b > 2)", 5);
+    CHECK(r.loop_count == 2);
+    CHECK(contains(r.formula, "until ((a > 1) or ((mmutils_loop_guard_0__"));
+    CHECK(contains(r.formula, "until ((b > 2) or ((mmutils_loop_guard_1__"));
+}
+
+TEST_CASE("repeat body: strings and comments keep their text", "[loop_guard]")
+{
+    auto r = guard_formula_loops(
+        "repeat /* c */ { s := 'until (z)'; while (1) { } } until (x > 0)", 5);
+    CHECK(r.loop_count == 2);
+    CHECK(contains(r.formula, "/* c */"));
+    CHECK(contains(r.formula, "'until (z)'"));
+    CHECK(contains(r.formula, "mmutils_loop_guard_1__ + 1) <= 5) and (1)"));
+}
+
 // ── Multiple / nested loops ───────────────────────────────────────────────────
 
 TEST_CASE("two sequential while loops get distinct guard variables", "[loop_guard]")
