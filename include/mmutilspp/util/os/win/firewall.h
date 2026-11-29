@@ -36,6 +36,10 @@ struct firewall
     inline mgpp::err init() noexcept
     {
 #if MG_OS__WIN_AVAIL
+        // Re-entrant: release what a previous call acquired before overwriting
+        // the interface pointer, otherwise the old COM reference leaks.
+        uninit();
+
         auto hr = CoCreateInstance(
             __uuidof(NetFwPolicy2),
             NULL,
@@ -61,6 +65,19 @@ struct firewall
             pNetFwPolicy2_->Release();
             pNetFwPolicy2_ = NULL;
         }
+#endif
+    }
+
+    //! @brief Whether the firewall policy interface was acquired successfully.
+    //! @return true when init() succeeded and the object can be used; false when
+    //!         construction-time initialisation failed, which the constructor
+    //!         cannot report through its return value.
+    inline bool valid() const noexcept
+    {
+#if MG_OS__WIN_AVAIL
+        return pNetFwPolicy2_ != nullptr;
+#else
+        return false;
 #endif
     }
 

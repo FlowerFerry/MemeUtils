@@ -1002,6 +1002,15 @@ inline DWORD service::__on_win_svc_ctrl_handler(
                 return mgpp::err{ MGEC__ERR, "Exception in stop pending callback" };
             }
         } };
+        // A second STOP/SHUTDOWN can arrive while the previous stop thread is
+        // still joinable, and assigning over a joinable std::thread calls
+        // std::terminate.  Join it first -- outside mutex_, because the stop
+        // thread locks mutex_ as its first action and joining under the lock
+        // would deadlock.
+        if (stop_thread_.joinable()) {
+            stop_thread_.join();
+        }
+
         {
             std::unique_lock lk{mutex_};
             stop_future_ = stop_task.get_future();
