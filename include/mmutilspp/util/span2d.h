@@ -131,24 +131,6 @@ private:
     storage_layout layout_;
 };
 
-// template<typename _Ty>
-// struct span3d_combined
-// {
-
-//     nonstd::span<_Ty> data_xy_;
-//     nonstd::span<_Ty> data_xz_;
-//     std::size_t x_size_;
-//     std::size_t y_size_;
-//     std::size_t z_size_;
-//     axis_info x_axis_;
-//     axis_info y_axis_;
-//     axis_info z_axis_;
-//     _Ty x_interval_;
-//     _Ty y_interval_;
-//     _Ty z_interval_;
-
-// };
-
 }
 }
 

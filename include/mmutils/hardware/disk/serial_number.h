@@ -66,21 +66,6 @@ MG_CAPI_INLINE mmstrstk_t mmuhw_get_disk_serial_number(const char* _disk_path, s
         return s; 
     }
 
-    // if (io_hdr.masked_status) {
-    //     mmsstk_init(&s, MMSTR__OBJ_SIZE);
-    //     return s; 
-    // }
-
-    // if (io_hdr.host_status) {
-    //     mmsstk_init(&s, MMSTR__OBJ_SIZE);
-    //     return s; 
-    // }
-
-    // if (io_hdr.driver_status) {
-    //     mmsstk_init(&s, MMSTR__OBJ_SIZE);
-    //     return s; 
-    // }
-
     reply_len = inquiry_buffer[3];
     reply_ptr = inquiry_buffer + 4;
     index_ptr = reply_ptr;
