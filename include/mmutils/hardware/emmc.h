@@ -9,6 +9,8 @@
 #include <mego/util/math.h>
 
 #if MEGO_OS__LINUX__AVAILABLE
+# include <stdio.h>
+# include <string.h>
 # include <dirent.h>
 # include <sys/stat.h>
 # include <limits.h>
@@ -70,203 +72,163 @@ MG_CAPI_INLINE void mmu_emmc_info_uninit(struct mmu_emmc_info* _info)
     mmstrstk_uninit(&_info->type);
 }
 
-//! @brief 获取指定设备的 eMMC 信息。
-//!
-//! @param _device_name 设备名称字符串。
-//! @param _slen 设备名称字符串的长度。
-//! @param _info 指向要填充的 mmu_emmc_info 结构体的指针。
-//! @return 返回操作结果，0 表示成功，非 0 表示失败。
-MG_CAPI_INLINE int mmu_get_emmc_info(const char* _device_name, size_t _slen, struct mmu_emmc_info* _info)
-{
 #if MEGO_OS__LINUX__AVAILABLE
-    char name[128];
+//! @brief Read one /sys/block/<dev>/device/<attr> value into @p _out.
+//! @param _out Must already be an initialised mmstrstk_t.
+//! @return 0 on success; non-zero when the attribute is missing, empty, or the
+//!         assignment into @p _out failed.
+//!
+//! This is the single implementation of the "open sysfs attribute -> read ->
+//! strip the line ending -> assign" sequence that used to be copied eight times.
+MG_CAPI_INLINE int mmu_emmc_read_sysfs_attr(const char* _dev, const char* _attr, mmstrstk_t* _out)
+{
     char path[PATH_MAX];
     char buf[512];
-    size_t len = 0;
     FILE* fp = NULL;
-    
-    strncpy (name, _device_name, MGU_MATH__MIN(_slen, sizeof(name) - 1));
-    name[sizeof(name) - 1] = '\0';
-    
-    snprintf(path, sizeof(path), "/sys/block/%s/device/cid", name);
+    size_t len = 0;
+
+    snprintf(path, sizeof(path), "/sys/block/%s/device/%s", _dev, _attr);
+
     fp = fopen(path, "r");
     if (fp == NULL) {
         return -1;
     }
-    
+
     len = fread(buf, 1, sizeof(buf), fp);
     fclose(fp);
     if (len == 0 || len >= sizeof(buf)) {
         return -1;
     }
-    
-    // remove '\n'
-    if (buf[len - 1] == '\n') {
-        buf[len - 1] = '\0';
+
+    // Strip the trailing line ending.
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
         --len;
     }
-    
-    mmstrstk_assign_by_utf8(&_info->cid, buf, len);
-
-    
-    snprintf(path, sizeof(path), "/sys/block/%s/device/csd", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->csd, buf, len);
-        }
-    }
-    
-    snprintf(path, sizeof(path), "/sys/block/%s/device/oemid", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->oemid, buf, len);
-        }
+    if (len == 0) {
+        return -1;
     }
 
-    snprintf(path, sizeof(path), "/sys/block/%s/device/name", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->name, buf, len);
-        }
+    return mmstrstk_assign_by_utf8(_out, (const mmbyte_t*)buf, (mmint_t)len);
+}
+#endif // MEGO_OS__LINUX__AVAILABLE
+
+//! @brief 获取指定设备的 eMMC 信息。
+//!
+//! @param _device_name 设备名称字符串。
+//! @param _slen 设备名称字符串的长度。
+//! @param _info 指向要填充的 mmu_emmc_info 结构体的指针。可以指向未初始化的内存：
+//!              st_size 与当前结构体大小不一致时，本函数会先调用
+//!              mmu_emmc_info_init() 初始化；若调用方已初始化过则沿用原有字段，
+//!              复用一个结构体时旧内容会被正常释放而不是泄漏。
+//! @return 0 表示成功；-1 表示失败；-2 表示参数非法。
+MG_CAPI_INLINE int mmu_get_emmc_info(const char* _device_name, size_t _slen, struct mmu_emmc_info* _info)
+{
+    if (_device_name == NULL || _info == NULL) {
+        return -2;
     }
 
-    snprintf(path, sizeof(path), "/sys/block/%s/device/serial", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->serial, buf, len);
-        }
+#if MEGO_OS__LINUX__AVAILABLE
+    char name[128];
+
+    // A caller may hand over a fresh, never-initialised struct: its st_size then
+    // does not match this build's layout, so initialise it here. When the caller
+    // did call mmu_emmc_info_init() the field already matches and is left alone,
+    // so reusing a struct releases its old strings instead of leaking them.
+    if (_info->st_size != (uint32_t)sizeof(struct mmu_emmc_info)) {
+        mmu_emmc_info_init(_info);
     }
 
-    snprintf(path, sizeof(path), "/sys/block/%s/device/manfid", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->manfid, buf, len);
-        }
+    strncpy(name, _device_name, MGU_MATH__MIN(_slen, sizeof(name) - 1));
+    name[sizeof(name) - 1] = '\0';
+
+    if (mmu_emmc_read_sysfs_attr(name, "cid", &_info->cid) != 0) {
+        return -1;
     }
 
-    snprintf(path, sizeof(path), "/sys/block/%s/device/date", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->date, buf, len);
-        }
-    }
-
-    snprintf(path, sizeof(path), "/sys/block/%s/device/type", name);
-    fp = fopen(path, "r");
-    if (fp) {
-        len = fread(buf, 1, sizeof(buf), fp);
-        fclose(fp);
-        if (len > 0 && len < sizeof(buf)) {
-            if (buf[len - 1] == '\n') {
-                buf[len - 1] = '\0';
-                --len;
-            }
-            mmstrstk_assign_by_utf8(&_info->type, buf, len);
-        }
-    }
+    // The remaining attributes are optional: a missing one leaves the field an
+    // empty string instead of whatever the caller's memory happened to contain.
+    (void)mmu_emmc_read_sysfs_attr(name, "csd",    &_info->csd);
+    (void)mmu_emmc_read_sysfs_attr(name, "oemid",  &_info->oemid);
+    (void)mmu_emmc_read_sysfs_attr(name, "name",   &_info->name);
+    (void)mmu_emmc_read_sysfs_attr(name, "serial", &_info->serial);
+    (void)mmu_emmc_read_sysfs_attr(name, "manfid", &_info->manfid);
+    (void)mmu_emmc_read_sysfs_attr(name, "date",   &_info->date);
+    (void)mmu_emmc_read_sysfs_attr(name, "type",   &_info->type);
 
     return 0;
-#endif
+#else
+    (void)_slen;
     return -1;
+#endif
 }
 
 //! @brief 获取系统中所有 eMMC 设备的信息列表。
 //!
 //! @param _info 指向 mmu_emmc_info 结构体数组的指针，用于存储获取到的信息。
-//! @param _size 指向大小变量的指针，用于存储数组大小。
-//! @return 返回操作结果，0 表示成功，非 0 表示失败。
+//!              传 NULL 表示只统计数量，不填充任何结构体。
+//! @param[in,out] _size 填充模式：入参是数组容量，出参是实际写入的数量；
+//!                      计数模式（_info 为 NULL）：入参被忽略，出参是设备总数。
+//! @return 0 表示成功；-1 表示无法打开 /sys/class/block；-2 表示参数非法。
 MG_CAPI_INLINE int mmu_get_emmc_info_list(struct mmu_emmc_info* _info, size_t* _size)
 {
+    if (_size == NULL) {
+        return -2;
+    }
+
 #if MEGO_OS__LINUX__AVAILABLE
-    struct mmu_emmc_info* info = _info;
-    size_t count = 0;
-    size_t max_count = (_info && _size) ? *_size : 0;
     struct dirent* ent = NULL;
-    DIR* dir = opendir("/sys/class/block");
-    if (dir == NULL)
-    {
+    DIR* dir = NULL;
+    size_t count = 0;
+    size_t capacity = (_info != NULL) ? *_size : 0;
+
+    dir = opendir("/sys/class/block");
+    if (dir == NULL) {
+        *_size = 0;
         return -1;
     }
 
     while ((ent = readdir(dir)) != NULL)
     {
-        if (ent->d_type != DT_LNK)
-        {
-            continue;
-        }
-
-        if (strncmp(ent->d_name, "mmcblk", 6) != 0)
-        {
-            continue;
-        }
-
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "/sys/class/block/%s/device/cid", ent->d_name);
-
         struct stat st;
-        if (stat(path, &st) != 0)
-        {
+
+        if (ent->d_type != DT_LNK) {
+            continue;
+        }
+        if (strncmp(ent->d_name, "mmcblk", 6) != 0) {
             continue;
         }
 
-        if (!info) {
-            if (_size)
-                ++(*_size);
+        snprintf(path, sizeof(path), "/sys/class/block/%s/device/cid", ent->d_name);
+        if (stat(path, &st) != 0) {
+            continue;
         }
-        else {
-            if (count >= max_count)
-                break;
-            if (mmu_get_emmc_info(ent->d_name, strlen(ent->d_name), &info[count]) == 0)
-                ++count;
+
+        // Counting mode: report how many devices exist.
+        if (_info == NULL) {
+            ++count;
+            continue;
+        }
+
+        // Fill mode: stop once the caller's array is full.
+        if (count >= capacity) {
+            break;
+        }
+
+        if (mmu_get_emmc_info(ent->d_name, strlen(ent->d_name), &_info[count]) == 0) {
+            ++count;
         }
     }
-    
+
     closedir(dir);
+
+    // In fill mode: number actually written. In counting mode: device total.
+    *_size = count;
     return 0;
-#endif 
+#else
+    (void)_info;
     return -1;
+#endif
 }
 
 #ifdef __cplusplus

@@ -74,6 +74,7 @@ FetchContent_Populate(rapidjson)
 # ── Test executable ───────────────────────────────────────────────────────────
 set(SOURCES
     test_value_range.cpp
+    test_emmc.cpp
     test_log_level.cpp
     test_future_watcher.cpp
     test_dispatcher.cpp
