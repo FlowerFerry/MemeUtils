@@ -12,7 +12,18 @@
 namespace mmupp {
 namespace fs {
 
-    inline memepp::string program_directory_path()
+namespace detail {
+
+    //! Which part of the executable path to return.
+    enum class exec_path_part
+    {
+        directory,  //!< Directory part, length given by the API's position output.
+        file        //!< Full executable path, length given by the API.
+    };
+
+    //! @brief Fetches the executable path once and returns the requested part.
+    //! @return An empty string when the path cannot be determined.
+    inline memepp::string exec_path(exec_path_part _part)
     {
         int pos = 0;
         int len = MegoUtil_GetExecutablePath(NULL, 0, NULL);
@@ -28,26 +39,19 @@ namespace fs {
             return {};
         }
 
-        return memepp::string{ vb.data(), pos };
+        return memepp::string{ vb.data(), (_part == exec_path_part::directory) ? pos : len };
+    }
+
+} // namespace detail
+
+    inline memepp::string program_directory_path()
+    {
+        return detail::exec_path(detail::exec_path_part::directory);
     }
 
     inline memepp::string program_file_path()
     {
-        int pos = 0;
-        int len = MegoUtil_GetExecutablePath(NULL, 0, NULL);
-        if (len <= 0)
-        {
-            return {};
-        }
-        memepp::variable_buffer vb{ len + 1, 0 };
-        len = MegoUtil_GetExecutablePath(
-            reinterpret_cast<char*>(vb.data()), len + 1, &pos);
-        if (len <= 0)
-        {
-            return {};
-        }
-
-        return memepp::string{ vb.data(), len };
+        return detail::exec_path(detail::exec_path_part::file);
     }
 
     inline memepp::string relative_with_program_path(const memepp::string_view& _path)

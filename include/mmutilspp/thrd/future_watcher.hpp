@@ -157,6 +157,44 @@ private:
 };
 
 // ============================================================
+// detail::poll_future_for - the single implementation of the
+// "50 ms slice + condition poll + final zero-wait" loop
+// ============================================================
+namespace detail {
+    constexpr auto conditional_poll_slice = std::chrono::milliseconds(50);
+
+    // Polls fut.wait_for(slice) in a loop up to total_timeout, calling
+    // condition() after each slice. Returns ready if fulfilled, timeout otherwise.
+    // The duration type stays generic so an exact timeout such as 1500 us is
+    // not truncated to whole milliseconds by the helper.
+    template <typename Fut, typename Duration, typename Cond>
+    std::future_status poll_future_for(Fut& fut, const Duration& total_timeout,
+                                       Cond&& condition)
+    {
+        auto deadline = std::chrono::steady_clock::now() + total_timeout;
+
+        while (true)
+        {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                break;
+
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+            auto slice = (remaining < conditional_poll_slice) ? remaining : conditional_poll_slice;
+
+            auto status = fut.wait_for(slice);
+            if (status == std::future_status::ready)
+                return std::future_status::ready;
+
+            if (condition())
+                break;
+        }
+
+        return fut.wait_for(std::chrono::seconds(0));
+    }
+}
+
+// ============================================================
 // shared_future_watcher<T>
 // ============================================================
 template <typename T>
@@ -225,28 +263,8 @@ public:
         if (!f_.valid())
             return std::future_status::ready;
 
-        using namespace std::chrono;
-        auto deadline = steady_clock::now() + timeout_duration;
-        constexpr auto poll_slice = milliseconds(50);
-
-        while (true)
-        {
-            auto now = steady_clock::now();
-            if (now >= deadline)
-                break;
-
-            auto remaining = duration_cast<milliseconds>(deadline - now);
-            auto slice = (remaining < poll_slice) ? remaining : poll_slice;
-
-            auto status = f_.wait_for(slice);
-            if (status == std::future_status::ready)
-                return std::future_status::ready;
-
-            if (condition())
-                break;
-        }
-
-        return f_.wait_for(seconds(0));
+        return detail::poll_future_for(
+            f_, timeout_duration, std::forward<Func>(condition));
     }
 
     // Wait until the given time point
@@ -270,27 +288,15 @@ public:
         if (!f_.valid())
             return std::future_status::ready;
 
-        using namespace std::chrono;
-        constexpr auto poll_slice = milliseconds(50);
-
-        while (true)
-        {
-            auto now = Clock::now();
-            if (now >= timeout_time)
-                break;
-
-            auto remaining = duration_cast<milliseconds>(timeout_time - now);
-            auto slice = (remaining < poll_slice) ? remaining : poll_slice;
-
-            auto status = f_.wait_for(slice);
-            if (status == std::future_status::ready)
-                return std::future_status::ready;
-
-            if (condition())
-                break;
-        }
-
-        return f_.wait_for(seconds(0));
+        // Same conversion the free future_wait_until() already performs:
+        // turn the absolute deadline into a relative duration and let the
+        // helper count it down on steady_clock.
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            timeout_time - Clock::now());
+        if (remaining.count() <= 0)
+            remaining = std::chrono::milliseconds(0);
+        return detail::poll_future_for(
+            f_, remaining, std::forward<Func>(condition));
     }
 
     // Check whether a future has been associated (i.e. set_future was called)
@@ -363,38 +369,6 @@ private:
 // ============================================================
 // Free functions: conditional wait for std::future and std::shared_future
 // ============================================================
-
-namespace detail {
-    constexpr auto conditional_poll_slice = std::chrono::milliseconds(50);
-
-    // Polls fut.wait_for(slice) in a loop up to total_timeout, calling
-    // condition() after each slice. Returns ready if fulfilled, timeout otherwise.
-    template <typename Fut, typename Cond>
-    std::future_status poll_future_for(Fut& fut, std::chrono::milliseconds total_timeout,
-                                       Cond&& condition)
-    {
-        auto deadline = std::chrono::steady_clock::now() + total_timeout;
-
-        while (true)
-        {
-            auto now = std::chrono::steady_clock::now();
-            if (now >= deadline)
-                break;
-
-            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-            auto slice = (remaining < conditional_poll_slice) ? remaining : conditional_poll_slice;
-
-            auto status = fut.wait_for(slice);
-            if (status == std::future_status::ready)
-                return std::future_status::ready;
-
-            if (condition())
-                break;
-        }
-
-        return fut.wait_for(std::chrono::seconds(0));
-    }
-}
 
 // ── std::future ──────────────────────────────────────────────────────────────
 
