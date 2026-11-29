@@ -238,6 +238,33 @@ private:
     mgpp::err __on_start_pending();
     mgpp::err __on_stop_pending();
 
+    //! State shared between a pending/started callback running on its own thread
+    //! and the thread that waits for it. Held by std::shared_ptr so the worker can
+    //! outlive the waiting function when the timeout expires.
+    struct pending_state
+    {
+        //! Set by the worker once the "pending" callback returned. The waiter stops
+        //! waiting here, or gives up earlier on timeout.
+        std::atomic_bool pending_called{ false };
+        //! Set by the waiter when it gave up. The worker checks it so that the
+        //! "started" callback does not run after the start was reported as failed.
+        std::atomic_bool abandoned{ false };
+        //! Written by the worker only. Read by the waiter only after
+        //! pending_called plus join, or after the worker detached and never
+        //! touches it again.
+        mgpp::err err;
+        pending_progress progress;
+    };
+
+    //! Reports _pending_state to the SCM until the worker signals pending_called,
+    //! restarting the deadline whenever the worker publishes progress.
+    //! @return true when the caller should join the worker, false on timeout (the
+    //!         caller detaches it instead of blocking here).
+    bool __wait_pending(
+        const std::shared_ptr<pending_state>& _state,
+        DWORD _pending_state,
+        DWORD _timeout_ms);
+
     void __log(mmupp::log::level _lvl, const memepp::string_view& _msg) const
     {
         auto log_fn = log_fn_.load();
@@ -1055,6 +1082,42 @@ inline LONG service::__on_unhandled_exception_handler(EXCEPTION_POINTERS *_lpExc
 #endif 
 
 #if MG_OS__WIN_AVAIL
+inline bool service::__wait_pending(
+    const std::shared_ptr<pending_state>& _state,
+    DWORD _pending_state,
+    DWORD _timeout_ms)
+{
+    DWORD64 start_time = GetTickCount64();
+    int last_progress = 0;
+    DWORD tick = _timeout_ms / 10;
+    if (tick < 150)
+        tick = 150; // Ensure we don't sleep less than 150ms
+    else if (tick > 1000)
+        tick = 1000; // Ensure we don't sleep more than 1 second
+
+    while (!_state->pending_called.load(std::memory_order_acquire)) {
+        {
+            std::unique_lock locker{ mutex_ };
+            __win_svc_report_status(
+                service_status_handle_, _pending_state, NO_ERROR, _timeout_ms, service_status_);
+        }
+
+        // Progress published by the callback restarts the deadline: a long
+        // operation that keeps reporting is not a hang.
+        int progress_rate = _state->progress.get_rate();
+        if (progress_rate != last_progress) {
+            last_progress = progress_rate;
+            start_time = GetTickCount64();
+        }
+        else if (GetTickCount64() - start_time > _timeout_ms) {
+            return false;
+        }
+
+        Sleep(tick);
+    }
+    return true;
+}
+
 inline mgpp::err service::__on_start_pending()
 {
     std::unique_lock locker{ mutex_ };
@@ -1068,75 +1131,53 @@ inline mgpp::err service::__on_start_pending()
     auto pending_timeout = start_pending_timeout_ms_;
     locker.unlock();
 
-    mgpp::err result;
-    std::atomic_bool pending_called{ false };
-    auto progress = std::make_shared<pending_progress>();
-    std::thread worker{ [&] {
-        try {
-            if (pending_fn) {
-                result = pending_fn(*progress);
-            } else {
-                result = {};
-            }
-        } catch (...) {
-            result = { MGEC__ERR, "Exception in service start pending callback" };
-        }
-        pending_called = true;
+    auto state = std::make_shared<pending_state>();
 
-        if (result) {
-            // If the pending callback returned an error, we don't call the started callback.
+    // Everything the worker touches is captured by value: on timeout the worker
+    // outlives this stack frame and keeps the shared state alive on its own.
+    std::thread worker{ [state, pending_fn, started_fn] {
+        try {
+            state->err = pending_fn ? pending_fn(state->progress) : mgpp::err{};
+        } catch (...) {
+            state->err = { MGEC__ERR, "Exception in service start pending callback" };
+        }
+        state->pending_called.store(true, std::memory_order_release);
+
+        // If the pending callback returned an error, or the caller already gave
+        // up, the started callback must not run.
+        if (state->err || state->abandoned.load(std::memory_order_acquire)) {
             return;
         }
 
         try {
-            if (started_fn) {
-                result = started_fn();
-            } else {
-                result = {};
-            }
+            state->err = started_fn ? started_fn() : mgpp::err{};
         } catch (...) {
-            result = { MGEC__ERR, "Exception in service started callback" };
+            state->err = { MGEC__ERR, "Exception in service started callback" };
         }
     } };
 
-    DWORD64 start_time = GetTickCount64();
-    int last_progress = 0;
-    auto tick = pending_timeout / 10;
-    if (tick < 150)
-        tick = 150; // Ensure we don't sleep less than 150ms
-    else if (tick > 1000)
-        tick = 1000; // Ensure we don't sleep more than 1 second
-    while (!pending_called) {
-        locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_START_PENDING, NO_ERROR, pending_timeout, service_status_);
-        locker.unlock();
-
-        int progress_rate = progress->get_rate();
-        if (progress_rate != last_progress) {
-            last_progress = progress_rate;
-            start_time = GetTickCount64();
+    if (!__wait_pending(state, SERVICE_START_PENDING, pending_timeout)) {
+        // The pending callback overran the deadline. Report the timeout instead of
+        // blocking here; the detached worker finishes on its own and the shared
+        // state keeps its data alive.
+        state->abandoned.store(true, std::memory_order_release);
+        if (worker.joinable()) {
+            worker.detach();
         }
-        else if (GetTickCount64() - start_time > pending_timeout) {
-            result = { MGEC__TIMEDOUT, "Timeout waiting for service start pending" };
-            break;
-        }
-
-        Sleep(tick);
+        return { MGEC__TIMEDOUT, "Timeout waiting for service start pending" };
     }
 
     if (worker.joinable()) {
         worker.join();
     }
 
-    if (!result) {
-        locker.lock();
+    if (!state->err) {
+        std::unique_lock status_locker{ mutex_ };
         __win_svc_report_status(
             service_status_handle_, SERVICE_RUNNING, NO_ERROR, 0, service_status_);
-        locker.unlock();
     }
 
-    return result;
+    return state->err;
 }
 #endif
 
@@ -1160,54 +1201,30 @@ inline mgpp::err service::__on_stop_pending()
     auto pending_timeout = stop_pending_timeout_ms_;
     locker.unlock();
 
-    mgpp::err result;
-    std::atomic_bool pending_called{ false };
-    auto progress = std::make_shared<pending_progress>();
-    std::thread worker{ [&] {
+    auto state = std::make_shared<pending_state>();
+
+    std::thread worker{ [state, pending_fn] {
         try {
-            if (pending_fn) {
-                result = pending_fn(*progress);
-            } else {
-                result = {};
-            }
+            state->err = pending_fn ? pending_fn(state->progress) : mgpp::err{};
         } catch (...) {
-            result = { MGEC__ERR, "Exception in service stop pending callback" };
+            state->err = { MGEC__ERR, "Exception in service stop pending callback" };
         }
-        pending_called = true;
+        state->pending_called.store(true, std::memory_order_release);
     } };
 
-    auto tick = pending_timeout / 10;
-    if (tick < 150)
-        tick = 150; // Ensure we don't sleep less than 150ms
-    else if (tick > 1000)
-        tick = 1000; // Ensure we don't sleep more than 1 second
-    
-    DWORD64 start_time = GetTickCount64();
-    int last_progress = 0;
-    while (!pending_called) {
-        locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, pending_timeout, service_status_);
-        locker.unlock();
-
-        int progress_rate = progress->get_rate();
-        if (progress_rate != last_progress) {
-            last_progress = progress_rate;
-            start_time = GetTickCount64();
+    if (!__wait_pending(state, SERVICE_STOP_PENDING, pending_timeout)) {
+        state->abandoned.store(true, std::memory_order_release);
+        if (worker.joinable()) {
+            worker.detach();
         }
-        else if (GetTickCount64() - start_time > pending_timeout) {
-            result = { MGEC__TIMEDOUT, "Timeout waiting for service stop pending" };
-            break;
-        }
-
-        Sleep(tick);
+        return { MGEC__TIMEDOUT, "Timeout waiting for service stop pending" };
     }
 
     if (worker.joinable()) {
         worker.join();
     }
 
-    return result;
+    return state->err;
 }
 #endif
     
