@@ -10,6 +10,12 @@
 #  include <shlobj.h>
 #  pragma comment(lib, "Shell32.lib")
 #  pragma comment(lib, "Ole32.lib")
+#else
+#  include <limits.h>
+#  include <pwd.h>
+#  include <stdlib.h>
+#  include <string.h>
+#  include <unistd.h>
 #endif
 
 #include <memepp/string.hpp>
@@ -22,6 +28,80 @@
 namespace mmupp {
 namespace fs {
 
+#if !MG_OS__WIN_AVAIL
+namespace detail {
+
+//! @brief Builds the per-executable user data directory for @p _exec_path.
+//!
+//! Split out of rec_writable_dir_path() so the fallback rules can be tested
+//! without a read-only executable directory. Follows the XDG base directory
+//! spec: XDG_DATA_HOME when it is set and non-empty, otherwise
+//! $HOME/.local/share, falling back to the passwd entry when HOME is unset.
+//!
+//! @param _exec_path Absolute path of the executable, e.g. "/usr/bin/myapp".
+//! @return "<data dir>/<exe name>/<exe directory without the leading '/'>", or
+//!         an empty string when no home directory can be determined.
+inline memepp::string user_data_dir_for(const char* _exec_path)
+{
+    if (_exec_path == NULL || _exec_path[0] == '\0')
+        return {};
+
+    const char* slash = strrchr(_exec_path, '/');
+    if (slash == NULL || slash[1] == '\0')
+        return {};
+
+    memepp::variable_buffer buffer;
+    const char* data_home = getenv("XDG_DATA_HOME");
+    if (data_home != NULL && data_home[0] != '\0')
+    {
+        // XDG_DATA_HOME already is the data directory; nothing is appended to it.
+        buffer.append(memepp::string_view{ data_home });
+    }
+    else
+    {
+        const char* home = getenv("HOME");
+        if (home == NULL || home[0] == '\0')
+        {
+            // Processes started without HOME (e.g. from some service managers)
+            // still have a passwd entry.
+            struct passwd* pw = getpwuid(getuid());
+            home = (pw != NULL) ? pw->pw_dir : NULL;
+        }
+
+        if (home == NULL || home[0] == '\0')
+            return {};
+
+        buffer.append(memepp::string_view{ home });
+        buffer.append(memepp::string_view{ "/.local/share" });
+    }
+
+    // "<data dir>/<exe name>/<dir>", where <dir> drops its leading '/' so the
+    // result never contains a doubled separator.
+    char dirbuf[PATH_MAX];
+    const size_t dir_len = static_cast<size_t>(slash - _exec_path);
+    if (dir_len >= sizeof(dirbuf))
+        return {};
+    memcpy(dirbuf, _exec_path, dir_len);
+    dirbuf[dir_len] = '\0';
+
+    const char* dir = dirbuf;
+    if (dir[0] == '/')
+        ++dir;
+
+    buffer.append(memepp::string_view{ "/" });
+    buffer.append(memepp::string_view{ slash + 1 });
+    buffer.append(memepp::string_view{ "/" });
+    buffer.append(memepp::string_view{ dir });
+
+    memepp::string str;
+    buffer.release(str);
+    return str;
+}
+
+} // namespace detail
+#endif // !MG_OS__WIN_AVAIL
+
+
 /**
  * @brief 推荐一个可写的目录路径，用于存储应用程序记录、日志或其他持久化数据。
  *
@@ -32,7 +112,7 @@ namespace fs {
  * @details
  * - **跨平台行为**：
  *   - 在Windows上：使用宽字符路径（wchar_t）以兼容Unicode。首先检查可执行文件的目录。如果不可写，则通过SHGetKnownFolderPath获取LocalAppData文件夹（例如，C:\Users\用户名\AppData\Local），并基于可执行文件的名称和驱动器路径构建子目录。构建的路径通过包含可执行文件的名称（不带.exe后缀）和相对于驱动器的完整路径来确保唯一性（例如，LocalAppData\myapp\C\Path\To\Exe）。
- *   - 在非Windows上（例如，Linux/macOS）：使用窄字符路径。首先检查可执行文件的目录。如果不可写，则在用户主目录下按照类似XDG的约定构建路径（例如，~/.local/share/myapp//path/to/exe），其中"myapp"是可执行文件名，并附加完整可执行路径以确保唯一性。
+ *   - 在非Windows上（例如，Linux/macOS）：使用窄字符路径。首先检查可执行文件的目录。如果不可写，则按 XDG 基目录规范构建路径：优先使用非空的 XDG_DATA_HOME，否则使用 $HOME/.local/share，$HOME 缺失时用 getpwuid 查询。路径为 <数据目录>/<可执行文件名>/<去掉前导 '/' 的可执行文件绝对路径>（例如，/home/用户名/.local/share/myapp/usr/bin）。
  *
  * - **优先级和回退机制**：
  *   1. 使用mgu_get_exec_[w_]path检索可执行文件的路径并提取目录部分。
@@ -71,7 +151,7 @@ namespace fs {
  * @endcode
  *
  *   - 在Windows上（可执行文件：C:\Program Files\MyApp\myapp.exe）：可能返回 "C:\Users\Username\AppData\Local\myapp\C\Program Files\MyApp"
- *   - 在Linux上（可执行文件：/usr/bin/myapp）：可能返回 "/home/username/.local/share/myapp//usr/bin"
+ *   - 在Linux上（可执行文件：/usr/bin/myapp）：可能返回 "/home/username/.local/share/myapp/usr/bin"
  *
  * @return 包含推荐可写目录路径的memepp::string，如果失败则为空字符串。
  *         路径不包含尾部斜杠，除非它是根目录。
@@ -124,22 +204,21 @@ inline memepp::string rec_writable_dir_path()
     char exec_path[PATH_MAX];
     int dir_pos = -1;
     int plen = mgu_get_exec_path(exec_path, PATH_MAX, &dir_pos);
-    if (plen < 0)
+    if (plen < 0 || plen >= static_cast<int>(sizeof(exec_path)))
         return {};
-    
-    exec_path[dir_pos] = '\0';
+
+    // Keep the full path: the fallback builder needs the executable name too.
+    char exe_path[PATH_MAX];
+    memcpy(exe_path, exec_path, static_cast<size_t>(plen));
+    exe_path[plen] = ' ';
+
+    exec_path[dir_pos] = ' ';
     if (mgfs__is_dir_writable(exec_path, dir_pos))
         return memepp::string{ exec_path, dir_pos };
-    
-    memepp::variable_buffer buffer;
-    buffer.append(memepp::string_view{ "~/.local/share/" });
-    buffer.append(memepp::string_view{ exec_path + dir_pos + 1 });
-    buffer.append(memepp::string_view{ "/" });
-    buffer.append(memepp::string_view{ exec_path });
 
-    memepp::string str;
-    buffer.release(str);
-    return str;
+    // XDG / HOME rules live in detail::user_data_dir_for() so that they can be
+    // covered by tests without a read-only executable directory.
+    return detail::user_data_dir_for(exe_path);
 #endif
 }
 

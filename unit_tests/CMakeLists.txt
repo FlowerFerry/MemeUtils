@@ -87,6 +87,7 @@ set(SOURCES
     test_span2d.cpp
     test_yyjson_number.cpp
     test_rapidjson_to_yyjson.cpp
+    test_rec_dir_path.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SOURCES})
