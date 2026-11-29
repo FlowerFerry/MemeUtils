@@ -69,7 +69,12 @@ FetchContent_MakeAvailable(yyjson)
 FetchContent_Declare(
   rapidjson
   GIT_REPOSITORY https://${GIT_HOST}/Tencent/rapidjson.git
-  GIT_TAG v1.1.0
+  # Source: https://github.com/Tencent/rapidjson
+  # Not v1.1.0: its GenericStringRef assigns to a const member, which GCC 15
+  # rejects outright under -Wtemplate-body. 862c39be ("Explicitly disable copy
+  # assignment operator") fixes it; this commit is the current master head.
+  # Upgrade: bump the hash, then rebuild and run the whole suite before committing.
+  GIT_TAG 297637bc0a0f00dc504dbc1a47ebdaa577f8ae19
   GIT_SUBMODULES ""
   SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/rapidjson
 )
