@@ -33,7 +33,9 @@ add_subdirectory(deps/MemeString)
 FetchContent_Declare(
   concurrentqueue
   GIT_REPOSITORY https://${GIT_HOST}/cameron314/concurrentqueue.git
-  GIT_TAG master
+  # Source: https://github.com/cameron314/concurrentqueue
+  # Upgrade: bump the tag, then rebuild and run the whole suite before committing.
+  GIT_TAG v1.0.5
   SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/concurrentqueue
 )
 FetchContent_Populate(concurrentqueue)
@@ -43,7 +45,9 @@ add_subdirectory(deps/concurrentqueue)
 FetchContent_Declare(
   span-lite
   GIT_REPOSITORY https://${GIT_HOST}/martinmoene/span-lite.git
-  GIT_TAG master
+  # Source: https://github.com/martinmoene/span-lite
+  # Upgrade: bump the tag, then rebuild and run the whole suite before committing.
+  GIT_TAG v0.11.0
   GIT_SUBMODULES ""
   SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/span-lite
 )
