@@ -134,15 +134,18 @@ private:
             }
             locker.unlock();
 
+            // Count the task before it leaves the queue.  Otherwise the queue is
+            // already empty while tasks_running_ is still 0, and
+            // wait_for_tasks() could return before this task has run.
+            ++tasks_running_;
             if (queue_.try_dequeue(item)) {
-                ++tasks_running_;
                 try {
                     callback_(std::move(item));
                 }
                 catch (...) {
                 }
-                --tasks_running_;
-            } 
+            }
+            --tasks_running_;
 
             locker.lock();
             if (waiting_ && !tasks_running_ && (paused_ || queue_.size_approx() == 0))
