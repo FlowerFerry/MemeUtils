@@ -23,8 +23,11 @@ struct subtag
 
     subtag() noexcept = default;
 
+    // A value longer than max_size cannot be represented, so it is rejected
+    // (stored as empty) rather than silently truncated: a truncated subtag
+    // would otherwise look well-formed while holding the wrong text.
     subtag(const uint8_t* _data, size_t _size) noexcept
-        : size_{ (_size > max_size) ? static_cast<uint8_t>(max_size)
+        : size_{ (_size > max_size) ? static_cast<uint8_t>(0)
                                     : static_cast<uint8_t>(_size) }
     {
         for (size_t i = 0; i < size_; ++i)
@@ -58,15 +61,26 @@ struct simple_tag
 {
     simple_tag() = default;
 
+    //! @brief Builds a tag from its parts.
+    //! @details The parts go through the same validation and case normalization
+    //!          as parse_from() (language lower case, script title case, region
+    //!          upper case), so a tag built here compares equal to the tag parsed
+    //!          from the equivalent string.
+    //!          A part that is not a well-formed BCP 47 subtag makes the whole tag
+    //!          invalid; it is never silently truncated or dropped.
     simple_tag(
         const memepp::string_view& _language,
         const memepp::string_view& _script = {},
         const memepp::string_view& _region = {})
-        : language_{ _language.bytes(), static_cast<size_t>(_language.size()) },
-          script_{ _script.bytes(), static_cast<size_t>(_script.size()) },
-          region_{ _region.bytes(), static_cast<size_t>(_region.size()) },
-          valid_{ _language.size() >= 2 && _language.size() <= 3 && is_alpha(_language) }
-    {}
+    {
+        valid_ = normalize_subtag(subtag_kind::language, _language, language_);
+
+        if (valid_ && !_script.empty())
+            valid_ = normalize_subtag(subtag_kind::script, _script, script_);
+
+        if (valid_ && !_region.empty())
+            valid_ = normalize_subtag(subtag_kind::region, _region, region_);
+    }
 
     simple_tag(const simple_tag& _other) = default;
     simple_tag(simple_tag&& _other) noexcept = default;
@@ -135,66 +149,33 @@ struct simple_tag
     {
         simple_tag tag;
         size_t start = 0;
-        size_t end = 0;
-        size_t len = _sv.size();
+        const size_t len = _sv.size();
         size_t part_index = 0;
-        bool has_region = false;
 
-        for (; end <= len; ++end) {
-            if (end == len || _sv.at(end) == '-' || _sv.at(end) == '_')
-            {
-                memepp::string_view part = _sv.substr(start, end - start);
-                start = end + 1;  // Always update start
+        for (size_t end = 0; end <= len; ++end) {
+            if (end != len && _sv.at(end) != '-' && _sv.at(end) != '_')
+                continue;
 
-                if (part_index == 0) {
-                    // Language: 2-3 alpha chars
-                    if (part.size() < 2 || part.size() > 3 || !is_alpha(part))
-                        break;
-                    tag.language_ = subtag{ part.bytes(), static_cast<size_t>(part.size()) };
-                    std::transform(
-                        tag.language_.begin(), tag.language_.end(),
-                        tag.language_.begin(),
-                        [](unsigned char c){ return std::tolower(c); });
+            const memepp::string_view part = _sv.substr(start, end - start);
+            start = end + 1;
+
+            if (part_index == 0) {
+                // Language: 2-3 alpha chars. An invalid language aborts parsing.
+                if (!normalize_subtag(subtag_kind::language, part, tag.language_))
+                    break;
+                part_index++;
+            } else if (part_index == 1) {
+                // Script (4 alpha) or region (2 alpha / 3 digit).
+                // An invalid part is skipped and parsing continues.
+                if (normalize_subtag(subtag_kind::script, part, tag.script_))
                     part_index++;
-                } else if (part_index == 1) {
-                    // Script: 4 alpha chars
-                    if (part.size() == 4 && is_alpha(part)) {
-                        tag.script_ = subtag{ part.bytes(), static_cast<size_t>(part.size()) };
-                        std::transform(
-                            tag.script_.begin(), tag.script_.end(),
-                            tag.script_.begin(),
-                            [](unsigned char c){ return std::tolower(c); });
-                        tag.script_.data()[0] = std::toupper(tag.script_.data()[0]);
-                        part_index++;
-                    }
-                    // Region: 2 alpha or 3 digit
-                    else if (!has_region &&
-                             ((part.size() == 2 && is_alpha(part)) ||
-                              (part.size() == 3 && is_digit(part)))) {
-                        tag.region_ = subtag{ part.bytes(), static_cast<size_t>(part.size()) };
-                        std::transform(
-                            tag.region_.begin(), tag.region_.end(),
-                            tag.region_.begin(),
-                            [](unsigned char c){ return std::toupper(c); });
-                        has_region = true;
-                        part_index++;
-                    }
-                    // Invalid part: skip but continue parsing
-                } else if (part_index == 2) {
-                    // Region: 2 alpha or 3 digit (only if not already set)
-                    if (!has_region &&
-                        ((part.size() == 2 && is_alpha(part)) ||
-                         (part.size() == 3 && is_digit(part)))) {
-                        tag.region_ = subtag{ part.bytes(), static_cast<size_t>(part.size()) };
-                        std::transform(
-                            tag.region_.begin(), tag.region_.end(),
-                            tag.region_.begin(),
-                            [](unsigned char c){ return std::toupper(c); });
-                        has_region = true;
-                        part_index++;
-                    }
-                    // Invalid or duplicate region: skip
-                }
+                else if (normalize_subtag(subtag_kind::region, part, tag.region_))
+                    part_index++;
+            } else if (part_index == 2) {
+                // Region: only when none has been picked up yet.
+                if (tag.region_.empty() &&
+                    normalize_subtag(subtag_kind::region, part, tag.region_))
+                    part_index++;
             }
         }
 
@@ -223,6 +204,57 @@ private:
     static bool is_digit(const memepp::string_view& _sv) {
         return !_sv.empty() &&
             std::all_of(_sv.begin(), _sv.end(), [](unsigned char c){ return std::isdigit(c); });
+    }
+
+    enum class subtag_kind { language, script, region };
+
+    //! @brief Validates @p _part as a subtag of @p _kind and stores its
+    //!        normalized form in @p _out.
+    //! @details This is the single place where the subtag rules live, so the
+    //!          three-argument constructor and parse_from() cannot drift apart.
+    //!          Normalization follows BCP 47 conventions: language lower case,
+    //!          script title case, region upper case.
+    //! @return false when @p _part is not well formed; @p _out is then untouched.
+    static bool normalize_subtag(subtag_kind _kind,
+                                 const memepp::string_view& _part,
+                                 subtag& _out)
+    {
+        switch (_kind) {
+        case subtag_kind::language:
+            if (_part.size() < 2 || _part.size() > 3 || !is_alpha(_part))
+                return false;
+            break;
+        case subtag_kind::script:
+            if (_part.size() != 4 || !is_alpha(_part))
+                return false;
+            break;
+        case subtag_kind::region:
+            if (!((_part.size() == 2 && is_alpha(_part)) ||
+                  (_part.size() == 3 && is_digit(_part))))
+                return false;
+            break;
+        }
+
+        _out = subtag{ _part.bytes(), static_cast<size_t>(_part.size()) };
+
+        switch (_kind) {
+        case subtag_kind::language:
+            std::transform(_out.begin(), _out.end(), _out.begin(),
+                [](unsigned char c) { return std::tolower(c); });
+            break;
+        case subtag_kind::script:
+            std::transform(_out.begin(), _out.end(), _out.begin(),
+                [](unsigned char c) { return std::tolower(c); });
+            _out.data()[0] = static_cast<uint8_t>(
+                std::toupper(static_cast<unsigned char>(_out.data()[0])));
+            break;
+        case subtag_kind::region:
+            std::transform(_out.begin(), _out.end(), _out.begin(),
+                [](unsigned char c) { return std::toupper(c); });
+            break;
+        }
+
+        return true;
     }
 
     subtag language_;

@@ -315,3 +315,57 @@ TEST_CASE("std::hash simple_tag usable in unordered_set", "[locale][tag][hash]")
     CHECK(set.count(parse("en-US")) == 0);
     CHECK(set.count(parse("en")) == 1);
 }
+
+// ---------------------------------------------------------------------------
+// Constructor and parse_from must be the same equivalence relation
+// ---------------------------------------------------------------------------
+
+TEST_CASE("simple_tag ctor equals parse_from for the same logical tag", "[locale][tag][ctor]") {
+    CHECK(simple_tag("en", "", "us") == parse("en-US"));
+    CHECK(simple_tag("zh", "hans", "cn") == parse("zh-Hans-CN"));
+    CHECK(simple_tag("EN", "HANS", "CN") == parse("en-Hans-CN"));
+    CHECK(simple_tag("en") == parse("en"));
+    CHECK(simple_tag("en", "", "419") == parse("en-419"));
+    CHECK_FALSE(simple_tag("EN", "HANS", "CN") == parse("zh-Hans-CN"));
+}
+
+TEST_CASE("simple_tag ctor normalizes the same way parse_from does", "[locale][tag][ctor]") {
+    CHECK(to_str(simple_tag("EN").language()) == "en");
+    CHECK(to_str(simple_tag("en", "hans", "cn").script()) == "Hans");
+    CHECK(to_str(simple_tag("en", "hans", "cn").region()) == "CN");
+    CHECK(std::string(simple_tag("zh", "hans", "cn").to_string().c_str()) == "zh-Hans-CN");
+}
+
+TEST_CASE("simple_tag ctor rejects malformed parts instead of truncating", "[locale][tag][ctor]") {
+    // script must be exactly 4 alpha chars
+    CHECK_FALSE(simple_tag("en", "abcdefgh", "usa").valid());
+    CHECK_FALSE(simple_tag("en", "lat", "US").valid());
+    // region must be 2 alpha or 3 digit chars
+    CHECK_FALSE(simple_tag("en", "", "usa").valid());
+    CHECK_FALSE(simple_tag("en", "", "U").valid());
+    // language must be 2-3 alpha chars
+    CHECK_FALSE(simple_tag("e").valid());
+    CHECK_FALSE(simple_tag("engl").valid());
+}
+
+TEST_CASE("simple_tag ctor result is findable in an unordered_set of parsed tags", "[locale][tag][ctor]") {
+    std::unordered_set<simple_tag> set;
+    set.insert(parse("en-US"));
+    set.insert(parse("zh-Hans-CN"));
+
+    CHECK(set.count(simple_tag("en", "", "us")) == 1);
+    CHECK(set.count(simple_tag("EN", "", "US")) == 1);
+    CHECK(set.count(simple_tag("zh", "hans", "cn")) == 1);
+    CHECK(set.count(simple_tag("en", "", "gb")) == 0);
+}
+
+TEST_CASE("subtag refuses to store an over-long value", "[locale][tag][subtag]") {
+    const uint8_t too_long[] = { 'a', 'b', 'c', 'd', 'e' };
+    mmupp::locale::subtag s{ too_long, sizeof(too_long) };
+    CHECK(s.size() == 0);
+    CHECK(s.empty());
+
+    const uint8_t ok[] = { 'H', 'a', 'n', 's' };
+    mmupp::locale::subtag t{ ok, sizeof(ok) };
+    CHECK(t.size() == 4);
+}
