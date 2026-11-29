@@ -2,6 +2,9 @@
 #ifndef MMUPP_OPENEXT_NUMBER_H_INCLUDED
 #define MMUPP_OPENEXT_NUMBER_H_INCLUDED
 
+#include <cstring>
+#include <string>
+
 #include <yyjson.h>
 #include <meme/string_fwd.h>
 

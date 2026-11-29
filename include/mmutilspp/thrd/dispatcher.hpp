@@ -7,6 +7,8 @@
 #include <functional>
 #include <type_traits>
 #include <condition_variable>
+#include <cstddef>
+#include <memory>
 
 #include <concurrentqueue.h>
 

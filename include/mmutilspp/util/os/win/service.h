@@ -34,6 +34,10 @@ namespace util {
 namespace os {
 namespace win {
 
+// Default timeout shared by every service start/stop path, so the value is
+// changed in exactly one place.
+constexpr int default_service_timeout_ms = 30000;
+
 struct service_controller
 {
     enum class progress_rate_e 
@@ -53,12 +57,12 @@ struct service_controller
 
     struct start_options
     {
-        int timeout_ms = 30000; // Default timeout for service start
+        int timeout_ms = default_service_timeout_ms; // Default timeout for service start
     };
 
     struct stop_options
     {
-        int timeout_ms = 30000; // Default timeout for service stop
+        int timeout_ms = default_service_timeout_ms; // Default timeout for service stop
     };
 
     void set_service_name(const memepp::string_view& _name)
@@ -73,7 +77,7 @@ struct service_controller
 
 private:
     static mgpp::err __wait_service_status(
-        SC_HANDLE _scService, DWORD _desiredStatus, DWORD64 _timeout = 30000);
+        SC_HANDLE _scService, DWORD _desiredStatus, DWORD64 _timeout = default_service_timeout_ms);
 
 	static mgpp::err __stop_dependent_services(
         SC_HANDLE _scManager, SC_HANDLE _scService, const progress_rate_cb_t& _process_rate_cb);
@@ -87,9 +91,11 @@ private:
 };
 
 #define __MMUPP_UTIL_SVC_PRI_LOG(obj, lvl, msg) \
-    if (obj.log_lvl() <= lvl) { \
-        obj.__log(lvl, msg); \
-    }
+    do { \
+        if (obj.log_lvl() <= lvl) { \
+            obj.__log(lvl, msg); \
+        } \
+    } while (0)
 
 struct service
 {
@@ -312,8 +318,8 @@ private:
 #endif
     std::atomic<log::level> log_lvl_ = log::level::info;
     std::atomic_bool is_stopping_ = false;
-    int start_pending_timeout_ms_ = 30000; // Default timeout for service start pending
-    int stop_pending_timeout_ms_  = 30000;  // Default timeout for service stop
+    int start_pending_timeout_ms_ = default_service_timeout_ms; // Default timeout for service start pending
+    int stop_pending_timeout_ms_  = default_service_timeout_ms;  // Default timeout for service stop
 };
 
 inline service::service()
@@ -1388,7 +1394,7 @@ inline mgpp::err service_controller::__stop_dependent_services(
         }
 
         auto err = __wait_service_status(
-            hDependentService, SERVICE_STOPPED, 30000); // Wait for dependent service to stop
+            hDependentService, SERVICE_STOPPED, default_service_timeout_ms); // Wait for dependent service to stop
         if (err) {
             return err;
         }

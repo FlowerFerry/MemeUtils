@@ -5,6 +5,7 @@
 #include <memepp/string.hpp>
 #include <nonstd/span.hpp>
 
+#include <stdexcept>
 #include <type_traits>
 
 namespace mmupp {
