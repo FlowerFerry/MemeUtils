@@ -316,7 +316,7 @@ private:
     int stop_pending_timeout_ms_  = 30000;  // Default timeout for service stop
 };
 
-service::service()
+inline service::service()
 {
 #if MG_OS__WIN_AVAIL
     memset(&service_status_, 0, sizeof(service_status_));
