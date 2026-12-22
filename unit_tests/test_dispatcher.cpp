@@ -5,7 +5,10 @@
 #include <set>
 #include <thread>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <stdexcept>
+#include <vector>
 
 using mmupp::thrd::dispatcher;
 
@@ -160,4 +163,141 @@ TEST_CASE("dispatcher wait_for_tasks returns immediately on empty queue", "[disp
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     CHECK(elapsed < 500);
+}
+
+TEST_CASE("dispatcher wait_for_tasks blocks until the last callback completes", "[dispatcher]") {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    std::atomic<int> completed{0};
+
+    dispatcher<int> d(1, [&](int&&) {
+        started.set_value();
+        release_future.wait();
+        completed.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    d.submit(1);
+    started.get_future().wait();
+
+    std::atomic<bool> wait_returned{false};
+    std::thread waiter([&] {
+        d.wait_for_tasks();
+        wait_returned.store(true, std::memory_order_release);
+    });
+
+    // The callback is blocked: wait_for_tasks() must not return yet.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_FALSE(wait_returned.load(std::memory_order_acquire));
+    CHECK(completed.load() == 0);
+
+    release.set_value();
+    waiter.join();
+    CHECK(wait_returned.load());
+    CHECK(completed.load() == 1);
+}
+
+TEST_CASE("dispatcher wait_for_tasks wakes all concurrent waiters after the last task", "[dispatcher]") {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    std::atomic<int> completed{0};
+
+    dispatcher<int> d(1, [&](int&&) {
+        started.set_value();
+        release_future.wait();
+        completed.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    d.submit(1);
+    started.get_future().wait();
+
+    std::atomic<int> returned{0};
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 3; ++i) {
+        waiters.emplace_back([&] {
+            d.wait_for_tasks();
+            returned.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(returned.load(std::memory_order_acquire) == 0);
+    CHECK(completed.load() == 0);
+
+    release.set_value();
+    for (auto& t : waiters)
+        t.join();
+    CHECK(returned.load() == 3);
+    CHECK(completed.load() == 1);
+}
+
+TEST_CASE("dispatcher reset waits for in-flight tasks and keeps queued tasks", "[dispatcher]") {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    std::atomic<bool> first_task{true};
+    std::atomic<int> processed{0};
+
+    dispatcher<int> d(1, [&](int&&) {
+        if (first_task.exchange(false, std::memory_order_acq_rel)) {
+            started.set_value();
+            release_future.wait();
+        }
+        processed.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    d.submit(0);                       // blocks inside the callback
+    started.get_future().wait();
+    for (int i = 1; i <= 5; ++i)       // queued behind the blocked task
+        d.submit(i);
+
+    std::atomic<bool> reset_done{false};
+    std::thread resetter([&] {
+        d.reset(2);
+        reset_done.store(true, std::memory_order_release);
+    });
+
+    // reset() waits for the in-flight callback only; queued tasks must stay.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_FALSE(reset_done.load(std::memory_order_acquire));
+    CHECK(processed.load() == 0);
+
+    release.set_value();
+    resetter.join();
+    CHECK(reset_done.load());
+
+    d.wait_for_tasks();
+    CHECK(processed.load() == 6);
+}
+
+TEST_CASE("dispatcher destructor waits until an in-flight callback finishes", "[dispatcher]") {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    std::atomic<int> completed{0};
+    std::atomic<bool> destroyed{false};
+
+    auto d = std::make_unique<dispatcher<int>>(1, [&](int&&) {
+        started.set_value();
+        release_future.wait();
+        completed.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    d->submit(1);
+    started.get_future().wait();
+
+    std::thread destroyer([&] {
+        d.reset();
+        destroyed.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_FALSE(destroyed.load(std::memory_order_acquire));
+    CHECK(completed.load() == 0);
+
+    release.set_value();
+    destroyer.join();
+    CHECK(destroyed.load());
+    CHECK(completed.load() == 1);
 }
