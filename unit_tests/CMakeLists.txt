@@ -110,6 +110,7 @@ set(SOURCES
     test_include_span2d.cpp
     test_include_dispatcher.cpp
     test_include_yyjson_number.cpp
+    test_service.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SOURCES})

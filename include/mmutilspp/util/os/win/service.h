@@ -21,6 +21,7 @@
 #include <thread>
 #include <future>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <functional>
 
@@ -234,6 +235,16 @@ struct service
 private:
     service();
 
+    //! Start phase state shared by the start worker thread and the service main
+    //! thread.  Guarded by mutex_.
+    enum class start_state_e : uint8_t
+    {
+        pending,  //!< Start callbacks are running; SERVICE_RUNNING not reported yet.
+        running,  //!< SERVICE_RUNNING has been reported.
+        failed,   //!< Start callbacks failed/timed out; terminal STOPPED pending.
+        stopped,  //!< Service left the start/run path; RUNNING must not be reported.
+    };
+
 #if MG_OS__WIN_AVAIL
 
 	void  __on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv);
@@ -262,14 +273,54 @@ private:
         pending_progress progress;
     };
 
+    //! Result of waiting for a pending callback to complete.
+    enum class pending_wait_result_e
+    {
+        completed,  //!< The pending callback signalled completion.
+        timed_out,  //!< The deadline expired before the callback finished.
+        aborted,    //!< The service left the start phase; stop reporting status.
+    };
+
     //! Reports _pending_state to the SCM until the worker signals pending_called,
     //! restarting the deadline whenever the worker publishes progress.
-    //! @return true when the caller should join the worker, false on timeout (the
-    //!         caller detaches it instead of blocking here).
-    bool __wait_pending(
+    pending_wait_result_e __wait_pending(
         const std::shared_ptr<pending_state>& _state,
         DWORD _pending_state,
         DWORD _timeout_ms);
+
+    //! Caller must hold mutex_.  Once the main loop has returned, the start
+    //! thread must no longer publish SERVICE_RUNNING.
+    inline void __latch_start_stopped_locked()
+    {
+        if (start_state_ == start_state_e::pending)
+            start_state_ = start_state_e::stopped;
+    }
+
+    //! Caller must hold mutex_.  Reports the terminal SERVICE_STOPPED state and
+    //! publishes the result the service main thread hands back to run().
+    //! When _result is empty but the start phase failed, the start error wins.
+    inline void __report_terminal_stopped_locked(const mgpp::err& _result)
+    {
+        start_state_ = start_state_e::stopped;
+        is_stopping_ = true;
+        mgpp::err result = _result;
+        if (!result && start_error_)
+            result = start_error_;
+        service_result_ = result;
+        __win_svc_report_status(
+            service_status_handle_, SERVICE_STOPPED,
+            result ? ERROR_INVALID_FUNCTION : NO_ERROR, 0, service_status_);
+    }
+
+    //! Caller must hold mutex_.  Reports SERVICE_STOPPED from control-handler
+    //! failure paths that do not carry an mgpp::err result.
+    inline void __report_stopped_status_locked(DWORD _exit_code)
+    {
+        start_state_ = start_state_e::stopped;
+        is_stopping_ = true;
+        __win_svc_report_status(
+            service_status_handle_, SERVICE_STOPPED, _exit_code, 0, service_status_);
+    }
 
     void __log(mmupp::log::level _lvl, const memepp::string_view& _msg) const
     {
@@ -318,6 +369,14 @@ private:
 #endif
     std::atomic<log::level> log_lvl_ = log::level::info;
     std::atomic_bool is_stopping_ = false;
+    //! Start phase state shared with the service main thread.  Guarded by mutex_.
+    start_state_e start_state_ = start_state_e::pending;
+    mgpp::err start_error_;
+    mgpp::err service_result_;
+    //! True while a control-handler stop flow has not finished publishing its
+    //! stop_pending future yet.  Guarded by mutex_.
+    bool stop_flow_active_ = false;
+    std::condition_variable stop_flow_cv_;
     int start_pending_timeout_ms_ = default_service_timeout_ms; // Default timeout for service start pending
     int stop_pending_timeout_ms_  = default_service_timeout_ms;  // Default timeout for service stop
 };
@@ -670,6 +729,9 @@ inline mgpp::err service::run()
     if (service_name_.empty())
         return { MGEC__INVAL, "Service name is not set" };
     auto service_name = service_name_;
+    service_result_ = {};
+    start_error_ = {};
+    stop_flow_active_ = false;
     locker.unlock();
 
     is_stopping_ = false;
@@ -685,7 +747,13 @@ inline mgpp::err service::run()
         return { mgec__from_sys_err(GetLastError()), "StartServiceCtrlDispatcher failed" };
     }
 
-    return exit_fn_ ? exit_fn_() : mgpp::err{};
+    mgpp::err result;
+    {
+        std::unique_lock locker{ mutex_ };
+        result = service_result_;
+    }
+    auto exit_result = exit_fn_ ? exit_fn_() : mgpp::err{};
+    return result ? result : exit_result;
 #else
     return { MGEC__OPNOTSUPP, "Service run is not supported on this OS" };
 #endif
@@ -757,6 +825,10 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
     }
     auto service_name = service_name_;
     auto start_pending_timeout = start_pending_timeout_ms_;
+    start_state_ = start_state_e::pending;
+    start_error_ = {};
+    service_result_ = {};
+    stop_flow_active_ = false;
     locker.unlock();
 
 	service_status_handle_ = RegisterServiceCtrlHandlerExW(
@@ -769,8 +841,10 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 	}
 
     locker.lock();
-	__win_svc_report_status(
-        service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_);
+    if (start_state_ == start_state_e::pending) {
+        __win_svc_report_status(
+            service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_);
+    }
     locker.unlock();
 
 	mgpp::err result;
@@ -784,16 +858,14 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 		report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, init callback throw exception");
         locker.lock();
-		__win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+		__report_terminal_stopped_locked({ MGEC__ERR, "Exception in service init callback" });
 		return;
 	}
 	if (result) {
         report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, init callback returned error");
         locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+        __report_terminal_stopped_locked(result);
 		return;
 	}
 
@@ -810,22 +882,22 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 		report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, start_req callback throw exception");
         locker.lock();
-		__win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+		__report_terminal_stopped_locked({ MGEC__ERR, "Exception in service start_req callback" });
 		return;
 	}
 	if (result) {
 		report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, start_req callback returned error");
         locker.lock();
-		__win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+		__report_terminal_stopped_locked(result);
 		return;
 	}
 
     locker.lock();
-	__win_svc_report_status(
+    if (start_state_ == start_state_e::pending) {
+        __win_svc_report_status(
             service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_);
+    }
     locker.unlock();
 
     std::thread thread {
@@ -868,8 +940,7 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
             report_event(service_name, event_level_e::info, 
                 L"In service::__on_win_svc_main, loop callback is not set");
             locker.lock();
-            __win_svc_report_status(
-                service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+            __report_terminal_stopped_locked({ MGEC__ERR, "Service loop callback is not set" });
             return;
         }
 	}
@@ -877,22 +948,31 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 		report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, loop callback throw exception");
         locker.lock();
-		__win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+		__report_terminal_stopped_locked({ MGEC__ERR, "Exception in service loop callback" });
 		return;
 	}
 	if (result) {
         report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, loop callback returned error");
         locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+        __report_terminal_stopped_locked(result);
 		return;
 	}
+
+    // The main loop has returned: the service is leaving the start/run phase.
+    // Latch that before the start thread can publish a late SERVICE_RUNNING.
+    {
+        std::unique_lock lk{mutex_};
+        __latch_start_stopped_locked();
+    }
 
     std::future<mgpp::err> fut;
     {
         std::unique_lock lk{mutex_};
+        // A stop control that just unblocked loop_fn_ may still be setting up
+        // its stop_pending future: wait for it so the terminal STOPPED status
+        // is only reported after the stop callbacks finish.
+        stop_flow_cv_.wait(lk, [this] { return !stop_flow_active_; });
         if (stop_future_.valid()) {
             fut = std::move(stop_future_);
         }
@@ -904,8 +984,7 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
         report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, stop request returned error");
         locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+        __report_terminal_stopped_locked(result);
         return;
     }
 
@@ -919,8 +998,7 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 		report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, stopped callback throw exception");
         locker.lock();
-		__win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+		__report_terminal_stopped_locked({ MGEC__ERR, "Exception in service stopped callback" });
 		return;
 	}
         
@@ -928,13 +1006,12 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
         report_event(service_name, event_level_e::error, 
             L"In service::__on_win_svc_main, stopped callback returned error");
         locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+        __report_terminal_stopped_locked(result);
 		return;
 	}
 
     locker.lock();
-	__win_svc_report_status(service_status_handle_, SERVICE_STOPPED, NO_ERROR, 0, service_status_);
+    __report_terminal_stopped_locked({});
     locker.unlock();
 
 }
@@ -962,12 +1039,16 @@ inline DWORD service::__on_win_svc_ctrl_handler(
         std::unique_lock locker{ mutex_ };
         auto service_name = service_name_;
         auto stop_pending_timeout = stop_pending_timeout_ms_;
+        // Entering the stop flow: the start thread must not publish
+        // SERVICE_RUNNING anymore, and the main thread waits for this flow to
+        // publish its stop_pending future before reporting STOPPED.
+        __latch_start_stopped_locked();
+        is_stopping_ = true;
+        stop_flow_active_ = true;
 		__win_svc_report_status(
             service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
         locker.unlock();
 			// Signal the service to stop.
-
-		is_stopping_ = true;
 		try {
             mgpp::err result;
             if (stop_req_fn_)
@@ -980,8 +1061,9 @@ inline DWORD service::__on_win_svc_ctrl_handler(
                 report_event(service_name, event_level_e::error, 
                     L"In service::__on_win_svc_ctrl_handler, stop_req callback returned error");
                 locker.lock();
-                __win_svc_report_status(
-                    service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+                __report_stopped_status_locked(ERROR_INVALID_FUNCTION);
+                stop_flow_active_ = false;
+                stop_flow_cv_.notify_all();
                 return NO_ERROR;
             }
 		}
@@ -989,8 +1071,9 @@ inline DWORD service::__on_win_svc_ctrl_handler(
 			report_event(service_name, event_level_e::error, 
                 L"In service::__on_win_svc_ctrl_handler, stop_req callback throw exception");
             locker.lock();
-			__win_svc_report_status(
-                service_status_handle_, SERVICE_STOPPED, ERROR_INVALID_FUNCTION, 0, service_status_);
+			__report_stopped_status_locked(ERROR_INVALID_FUNCTION);
+            stop_flow_active_ = false;
+            stop_flow_cv_.notify_all();
 			return NO_ERROR;
 		}
 
@@ -1023,7 +1106,9 @@ inline DWORD service::__on_win_svc_ctrl_handler(
             stop_thread_ = std::thread([task = std::move(stop_task)]() mutable {
                 task();
             });
+            stop_flow_active_ = false;
         }
+        stop_flow_cv_.notify_all();
 
 		return NO_ERROR;
 
@@ -1097,7 +1182,7 @@ inline LONG service::__on_unhandled_exception_handler(EXCEPTION_POINTERS *_lpExc
 #endif 
 
 #if MG_OS__WIN_AVAIL
-inline bool service::__wait_pending(
+inline service::pending_wait_result_e service::__wait_pending(
     const std::shared_ptr<pending_state>& _state,
     DWORD _pending_state,
     DWORD _timeout_ms)
@@ -1113,6 +1198,12 @@ inline bool service::__wait_pending(
     while (!_state->pending_called.load(std::memory_order_acquire)) {
         {
             std::unique_lock locker{ mutex_ };
+            if (_pending_state == SERVICE_START_PENDING &&
+                start_state_ != start_state_e::pending) {
+                // The service already left the start phase (stopped/exited);
+                // do not publish any further START_PENDING reports.
+                return pending_wait_result_e::aborted;
+            }
             __win_svc_report_status(
                 service_status_handle_, _pending_state, NO_ERROR, _timeout_ms, service_status_);
         }
@@ -1125,12 +1216,12 @@ inline bool service::__wait_pending(
             start_time = GetTickCount64();
         }
         else if (GetTickCount64() - start_time > _timeout_ms) {
-            return false;
+            return pending_wait_result_e::timed_out;
         }
 
         Sleep(tick);
     }
-    return true;
+    return pending_wait_result_e::completed;
 }
 
 inline mgpp::err service::__on_start_pending()
@@ -1138,61 +1229,91 @@ inline mgpp::err service::__on_start_pending()
     std::unique_lock locker{ mutex_ };
     if (!service_status_handle_)
         return { MGEC__INVAL, "Service status handle is not set" };
-    if (!start_pending_fn_ && !started_fn_) {
-        return {};
-    }
     auto pending_fn = start_pending_fn_;
     auto started_fn = started_fn_;
+    auto stop_req_fn = stop_req_fn_;
+    auto service_name = service_name_;
     auto pending_timeout = start_pending_timeout_ms_;
     locker.unlock();
 
-    auto state = std::make_shared<pending_state>();
+    mgpp::err result;
+    if (pending_fn || started_fn) {
+        auto state = std::make_shared<pending_state>();
 
-    // Everything the worker touches is captured by value: on timeout the worker
-    // outlives this stack frame and keeps the shared state alive on its own.
-    std::thread worker{ [state, pending_fn, started_fn] {
+        // Everything the worker touches is captured by value: on timeout the worker
+        // outlives this stack frame and keeps the shared state alive on its own.
+        std::thread worker{ [state, pending_fn, started_fn] {
+            try {
+                state->err = pending_fn ? pending_fn(state->progress) : mgpp::err{};
+            } catch (...) {
+                state->err = { MGEC__ERR, "Exception in service start pending callback" };
+            }
+            state->pending_called.store(true, std::memory_order_release);
+
+            // If the pending callback returned an error, or the caller already gave
+            // up, the started callback must not run.
+            if (state->err || state->abandoned.load(std::memory_order_acquire)) {
+                return;
+            }
+
+            try {
+                state->err = started_fn ? started_fn() : mgpp::err{};
+            } catch (...) {
+                state->err = { MGEC__ERR, "Exception in service started callback" };
+            }
+        } };
+
+        auto wait_result = __wait_pending(state, SERVICE_START_PENDING, pending_timeout);
+        if (wait_result != pending_wait_result_e::completed) {
+            // The pending callback overran the deadline, or the service left the
+            // start phase. Report the outcome instead of blocking here; the
+            // detached worker finishes on its own and the shared state keeps its
+            // data alive.
+            state->abandoned.store(true, std::memory_order_release);
+            if (worker.joinable()) {
+                worker.detach();
+            }
+            if (wait_result == pending_wait_result_e::timed_out)
+                result = { MGEC__TIMEDOUT, "Timeout waiting for service start pending" };
+            else
+                result = { MGEC__ERR, "Service start pending aborted" };
+        } else {
+            if (worker.joinable()) {
+                worker.join();
+            }
+            result = state->err;
+        }
+    }
+
+    bool notify_stop = false;
+    locker.lock();
+    if (start_state_ == start_state_e::pending) {
+        start_error_ = result;
+        if (result) {
+            start_state_ = start_state_e::failed;
+            is_stopping_ = true;
+            notify_stop = true;
+        } else {
+            start_state_ = start_state_e::running;
+            __win_svc_report_status(
+                service_status_handle_, SERVICE_RUNNING, NO_ERROR, 0, service_status_);
+        }
+    }
+    locker.unlock();
+
+    if (notify_stop) {
+        // Startup failed: wake the service main loop so the main thread reports
+        // the final STOPPED state and run() can return the error.
         try {
-            state->err = pending_fn ? pending_fn(state->progress) : mgpp::err{};
+            if (stop_req_fn)
+                (void)stop_req_fn();
         } catch (...) {
-            state->err = { MGEC__ERR, "Exception in service start pending callback" };
+            report_event(service_name, event_level_e::error,
+                L"In service::__on_start_pending, stop_req callback throw exception");
         }
-        state->pending_called.store(true, std::memory_order_release);
-
-        // If the pending callback returned an error, or the caller already gave
-        // up, the started callback must not run.
-        if (state->err || state->abandoned.load(std::memory_order_acquire)) {
-            return;
-        }
-
-        try {
-            state->err = started_fn ? started_fn() : mgpp::err{};
-        } catch (...) {
-            state->err = { MGEC__ERR, "Exception in service started callback" };
-        }
-    } };
-
-    if (!__wait_pending(state, SERVICE_START_PENDING, pending_timeout)) {
-        // The pending callback overran the deadline. Report the timeout instead of
-        // blocking here; the detached worker finishes on its own and the shared
-        // state keeps its data alive.
-        state->abandoned.store(true, std::memory_order_release);
-        if (worker.joinable()) {
-            worker.detach();
-        }
-        return { MGEC__TIMEDOUT, "Timeout waiting for service start pending" };
     }
 
-    if (worker.joinable()) {
-        worker.join();
-    }
-
-    if (!state->err) {
-        std::unique_lock status_locker{ mutex_ };
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_RUNNING, NO_ERROR, 0, service_status_);
-    }
-
-    return state->err;
+    return result;
 }
 #endif
 
@@ -1227,7 +1348,7 @@ inline mgpp::err service::__on_stop_pending()
         state->pending_called.store(true, std::memory_order_release);
     } };
 
-    if (!__wait_pending(state, SERVICE_STOP_PENDING, pending_timeout)) {
+    if (__wait_pending(state, SERVICE_STOP_PENDING, pending_timeout) != pending_wait_result_e::completed) {
         state->abandoned.store(true, std::memory_order_release);
         if (worker.joinable()) {
             worker.detach();
