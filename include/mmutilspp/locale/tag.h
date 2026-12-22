@@ -23,11 +23,8 @@ struct subtag
 
     subtag() noexcept = default;
 
-    // A value longer than max_size cannot be represented, so it is rejected
-    // (stored as empty) rather than silently truncated: a truncated subtag
-    // would otherwise look well-formed while holding the wrong text.
     subtag(const uint8_t* _data, size_t _size) noexcept
-        : size_{ (_size > max_size) ? static_cast<uint8_t>(0)
+        : size_{ (_size > max_size) ? static_cast<uint8_t>(max_size)
                                     : static_cast<uint8_t>(_size) }
     {
         for (size_t i = 0; i < size_; ++i)

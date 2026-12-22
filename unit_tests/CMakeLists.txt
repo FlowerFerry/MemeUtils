@@ -81,6 +81,16 @@ FetchContent_Declare(
 FetchContent_Populate(rapidjson)
 
 # ── Test executable ───────────────────────────────────────────────────────────
+enable_testing()
+
+# MemeString is pulled in as a subproject and calls enable_testing() itself.
+# Now that CTest is enabled at this level, its tests_not_configured
+# placeholder (a deliberately failing test registered when MemeString's own
+# tests are off) would be picked up by our ctest run.  Ignore it so only this
+# project's tests are executed.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/CTestCustom.cmake"
+"set(CTEST_CUSTOM_TESTS_IGNORE \"tests_not_configured\")\n")
+
 set(SOURCES
     test_value_range.cpp
     test_emmc.cpp
@@ -127,6 +137,8 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     concurrentqueue
     yyjson
 )
+
+add_test(NAME MemeUtils.UnitTests COMMAND ${PROJECT_NAME})
 
 add_custom_command(
   TARGET ${PROJECT_NAME} POST_BUILD

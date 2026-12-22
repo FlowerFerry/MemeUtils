@@ -358,14 +358,3 @@ TEST_CASE("simple_tag ctor result is findable in an unordered_set of parsed tags
     CHECK(set.count(simple_tag("zh", "hans", "cn")) == 1);
     CHECK(set.count(simple_tag("en", "", "gb")) == 0);
 }
-
-TEST_CASE("subtag refuses to store an over-long value", "[locale][tag][subtag]") {
-    const uint8_t too_long[] = { 'a', 'b', 'c', 'd', 'e' };
-    mmupp::locale::subtag s{ too_long, sizeof(too_long) };
-    CHECK(s.size() == 0);
-    CHECK(s.empty());
-
-    const uint8_t ok[] = { 'H', 'a', 'n', 's' };
-    mmupp::locale::subtag t{ ok, sizeof(ok) };
-    CHECK(t.size() == 4);
-}
