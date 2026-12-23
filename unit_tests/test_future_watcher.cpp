@@ -1085,3 +1085,193 @@ TEST_CASE("conditional wait is ready when the future completes just before a sub
         });
     }
 }
+
+// ---------------------------------------------------------------------------
+// Deferred futures: standard status semantics (deferred / ready / timeout)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct status_observation
+{
+    std::future_status status;
+    long long elapsed_us;
+    int condition_calls;
+};
+
+template <typename Fn>
+status_observation measure_status(Fn&& fn)
+{
+    std::atomic<int> calls{ 0 };
+    auto condition = [&calls]() {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto status = fn(condition);
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    return status_observation{ status, elapsed_us, calls.load(std::memory_order_relaxed) };
+}
+
+// A deferred future must be reported as deferred immediately: no busy loop and
+// no condition polling for the whole timeout (100 ms in these tests).
+template <typename Fn>
+void check_deferred_status_immediate(Fn&& fn)
+{
+    const auto o = measure_status(fn);
+    CHECK(o.status == std::future_status::deferred);
+    CHECK(o.elapsed_us < 50000);
+    CHECK(o.condition_calls == 0);
+}
+
+} // namespace
+
+TEST_CASE("deferred future status is returned immediately without polling", "[future_watcher][deferred]")
+{
+    SECTION("future_wait_for") {
+        std::atomic<bool> executed{ false };
+        auto fut = std::async(std::launch::deferred, [&executed] {
+            executed.store(true, std::memory_order_relaxed);
+            return 42;
+        });
+        check_deferred_status_immediate([&](auto& condition) {
+            return mmupp::thrd::future_wait_for(fut, std::chrono::milliseconds(100), condition);
+        });
+        // Waiting must not start the deferred task; get() does, per the standard.
+        CHECK_FALSE(executed.load(std::memory_order_relaxed));
+        CHECK(fut.get() == 42);
+        CHECK(executed.load(std::memory_order_relaxed));
+    }
+
+    SECTION("future_wait_until") {
+        auto fut = std::async(std::launch::deferred, [] { return 42; });
+        check_deferred_status_immediate([&](auto& condition) {
+            return mmupp::thrd::future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::milliseconds(100), condition);
+        });
+        CHECK(fut.get() == 42);
+    }
+
+    SECTION("shared_future_wait_for") {
+        auto fut = std::async(std::launch::deferred, [] { return 42; }).share();
+        check_deferred_status_immediate([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_for(fut, std::chrono::milliseconds(100), condition);
+        });
+        CHECK(fut.get() == 42);
+    }
+
+    SECTION("shared_future_wait_until") {
+        auto fut = std::async(std::launch::deferred, [] { return 42; }).share();
+        check_deferred_status_immediate([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::milliseconds(100), condition);
+        });
+        CHECK(fut.get() == 42);
+    }
+
+    SECTION("shared_future_watcher::wait_for") {
+        auto fut = std::async(std::launch::deferred, [] { return 42; }).share();
+        shared_future_watcher<int> watcher;
+        watcher.set_future(fut);
+        check_deferred_status_immediate([&](auto& condition) {
+            return watcher.wait_for(std::chrono::milliseconds(100), condition);
+        });
+        CHECK(fut.get() == 42);
+    }
+
+    SECTION("shared_future_watcher::wait_until") {
+        auto fut = std::async(std::launch::deferred, [] { return 42; }).share();
+        shared_future_watcher<int> watcher;
+        watcher.set_future(fut);
+        check_deferred_status_immediate([&](auto& condition) {
+            return watcher.wait_until(
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(100), condition);
+        });
+        CHECK(fut.get() == 42);
+    }
+}
+
+TEST_CASE("conditional wait keeps ready and timeout statuses", "[future_watcher][deferred]")
+{
+    SECTION("future_wait_for ready") {
+        std::promise<int> p;
+        auto fut = p.get_future();
+        p.set_value(5);
+        const auto o = measure_status([&](auto& condition) {
+            return mmupp::thrd::future_wait_for(fut, std::chrono::milliseconds(500), condition);
+        });
+        CHECK(o.status == std::future_status::ready);
+        CHECK(o.condition_calls == 0);
+        CHECK(o.elapsed_us < 50000);
+    }
+
+    SECTION("future_wait_for timeout") {
+        std::promise<int> p;
+        auto fut = p.get_future();
+        const auto o = measure_status([&](auto& condition) {
+            return mmupp::thrd::future_wait_for(fut, std::chrono::milliseconds(50), condition);
+        });
+        CHECK(o.status == std::future_status::timeout);
+        CHECK(o.condition_calls >= 1);
+        CHECK(o.condition_calls <= 100);
+        CHECK(o.elapsed_us >= 25000);
+        CHECK(o.elapsed_us < 500000);
+    }
+
+    SECTION("shared_future_wait_until ready") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        p.set_value(5);
+        const auto o = measure_status([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::milliseconds(500), condition);
+        });
+        CHECK(o.status == std::future_status::ready);
+        CHECK(o.condition_calls == 0);
+        CHECK(o.elapsed_us < 50000);
+    }
+
+    SECTION("shared_future_wait_until timeout") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        const auto o = measure_status([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::milliseconds(50), condition);
+        });
+        CHECK(o.status == std::future_status::timeout);
+        CHECK(o.condition_calls >= 1);
+        CHECK(o.condition_calls <= 100);
+        CHECK(o.elapsed_us >= 25000);
+        CHECK(o.elapsed_us < 500000);
+    }
+
+    SECTION("shared_future_watcher::wait_for ready") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        p.set_value(5);
+        shared_future_watcher<int> watcher;
+        watcher.set_future(fut);
+        const auto o = measure_status([&](auto& condition) {
+            return watcher.wait_for(std::chrono::milliseconds(500), condition);
+        });
+        CHECK(o.status == std::future_status::ready);
+        CHECK(o.condition_calls == 0);
+        CHECK(o.elapsed_us < 50000);
+    }
+
+    SECTION("shared_future_watcher::wait_for timeout") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        shared_future_watcher<int> watcher;
+        watcher.set_future(fut);
+        const auto o = measure_status([&](auto& condition) {
+            return watcher.wait_for(std::chrono::milliseconds(50), condition);
+        });
+        CHECK(o.status == std::future_status::timeout);
+        CHECK(o.condition_calls >= 1);
+        CHECK(o.condition_calls <= 100);
+        CHECK(o.elapsed_us >= 25000);
+        CHECK(o.elapsed_us < 500000);
+    }
+}

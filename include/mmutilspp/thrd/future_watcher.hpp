@@ -164,7 +164,8 @@ namespace detail {
     constexpr auto conditional_poll_slice = std::chrono::milliseconds(50);
 
     // Polls fut.wait_for(slice) in a loop up to total_timeout, calling
-    // condition() after each slice. Returns ready if fulfilled, timeout otherwise.
+    // condition() after each slice. Returns ready if fulfilled, deferred
+    // immediately if the future is deferred, timeout otherwise.
     // The remaining time keeps the clock's full precision so an exact timeout
     // such as 1500 us is not truncated to whole milliseconds; it is only capped
     // by the 50 ms poll slice.
@@ -188,6 +189,8 @@ namespace detail {
             auto status = fut.wait_for(slice);
             if (status == std::future_status::ready)
                 return std::future_status::ready;
+            if (status == std::future_status::deferred)
+                return std::future_status::deferred;
 
             if (condition())
                 break;
@@ -255,9 +258,11 @@ public:
     // timeout_duration. After each poll, calls condition(); if condition()
     // returns true the wait is interrupted early.
     // Returns std::future_status::ready when the future is fulfilled,
-    // std::future_status::timeout when the total duration expires or the
-    // condition interrupted. The caller should check the condition variable
-    // separately to distinguish between timeout and early interruption.
+    // std::future_status::deferred immediately for a deferred future (the
+    // task is not started by waiting), std::future_status::timeout when the
+    // total duration expires or the condition interrupted. The caller should
+    // check the condition variable separately to distinguish between timeout
+    // and early interruption.
     template <typename Rep, typename Period, typename Func>
     std::future_status wait_for(
         const std::chrono::duration<Rep, Period>& timeout_duration,
