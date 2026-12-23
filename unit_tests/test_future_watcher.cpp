@@ -798,3 +798,290 @@ TEST_CASE("watcher progress delegation reaches shared_status", "[future_watcher]
     watcher.increment_progress(50);
     CHECK_THAT(watcher.progress_percent(), Catch::Matchers::WithinAbs(0.5, 1e-9));
 }
+
+// ---------------------------------------------------------------------------
+// Sub-millisecond timeout precision
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct wait_observation
+{
+    std::future_status status;
+    long long elapsed_us;
+    int condition_calls;
+};
+
+template <typename Fn>
+wait_observation measure_wait(Fn&& fn)
+{
+    std::atomic<int> calls{ 0 };
+    auto condition = [&calls]() {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto status = fn(condition);
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    return wait_observation{ status, elapsed_us, calls.load(std::memory_order_relaxed) };
+}
+
+// 900 us must not be truncated to 0 ms: the call has to wait for the timeout,
+// return timeout, and consult the condition at least once (without busy-spinning).
+template <typename Fn>
+void check_submillisecond_timeout(Fn&& fn)
+{
+    const auto o = measure_wait(fn);
+    CHECK(o.status == std::future_status::timeout);
+    // OS timer granularity may stretch the wait (notably on Windows), so only
+    // the lower bound is tight; returning early is the bug being guarded.
+    CHECK(o.elapsed_us >= 500);
+    CHECK(o.elapsed_us < 500000);
+    CHECK(o.condition_calls >= 1);
+    CHECK(o.condition_calls <= 100);
+}
+
+// 1900 us keeps its fractional millisecond: truncating to 1 ms would come back
+// after about 1000 us.
+template <typename Fn>
+void check_fractional_millisecond_timeout(Fn&& fn)
+{
+    const auto o = measure_wait(fn);
+    CHECK(o.status == std::future_status::timeout);
+    CHECK(o.elapsed_us >= 1500);
+    CHECK(o.elapsed_us < 500000);
+    CHECK(o.condition_calls >= 1);
+    CHECK(o.condition_calls <= 100);
+}
+
+// Fulfils its promise _delay after start(), handshaking first so the worker
+// thread's startup latency is not charged to the delay. Uses a busy loop
+// because sleep_for() is limited by the OS timer granularity.
+class delayed_fulfiller
+{
+public:
+    explicit delayed_fulfiller(std::chrono::microseconds _delay)
+    {
+        thread_ = std::thread([this, _delay] {
+            ready_.store(true, std::memory_order_release);
+            while (!go_.load(std::memory_order_acquire)) {}
+            const auto start = std::chrono::steady_clock::time_point(
+                std::chrono::steady_clock::duration(
+                    start_ticks_.load(std::memory_order_acquire)));
+            while (std::chrono::steady_clock::now() - start < _delay) {}
+            promise_.set_value(1);
+        });
+        while (!ready_.load(std::memory_order_acquire)) {}
+    }
+
+    void start()
+    {
+        start_ticks_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                           std::memory_order_release);
+        go_.store(true, std::memory_order_release);
+    }
+
+    std::future<int> future() { return promise_.get_future(); }
+
+    ~delayed_fulfiller()
+    {
+        go_.store(true, std::memory_order_release);
+        if (thread_.joinable())
+            thread_.join();
+    }
+
+private:
+    std::promise<int> promise_;
+    std::atomic<bool> ready_{ false };
+    std::atomic<bool> go_{ false };
+    std::atomic<std::chrono::steady_clock::duration::rep> start_ticks_{ 0 };
+    std::thread thread_;
+};
+
+template <typename Fn>
+void check_ready_before_deadline(delayed_fulfiller& _fulfiller, Fn&& fn)
+{
+    _fulfiller.start();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int> calls{ 0 };
+    auto condition = [&calls]() {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    const auto status = fn(condition);
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(status == std::future_status::ready);
+    CHECK(elapsed_us < 500000);
+}
+
+} // namespace
+
+TEST_CASE("sub-millisecond conditional waits are not truncated to zero", "[future_watcher][precision]")
+{
+    SECTION("future_wait_for") {
+        std::promise<int> p;
+        auto fut = p.get_future();
+        check_submillisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::future_wait_for(fut, std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("future_wait_until") {
+        std::promise<int> p;
+        auto fut = p.get_future();
+        check_submillisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_wait_for") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        check_submillisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_for(fut, std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_wait_until") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        check_submillisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_watcher::wait_until") {
+        std::promise<int> p;
+        shared_future_watcher<int> watcher;
+        watcher.set_future(p.get_future().share());
+        check_submillisecond_timeout([&](auto& condition) {
+            return watcher.wait_until(
+                std::chrono::steady_clock::now() + std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_watcher::wait_for") {
+        std::promise<int> p;
+        shared_future_watcher<int> watcher;
+        watcher.set_future(p.get_future().share());
+        check_submillisecond_timeout([&](auto& condition) {
+            return watcher.wait_for(std::chrono::microseconds(900), condition);
+        });
+    }
+}
+
+TEST_CASE("fractional-millisecond conditional waits keep the millisecond fraction", "[future_watcher][precision]")
+{
+    SECTION("future_wait_for") {
+        std::promise<int> p;
+        auto fut = p.get_future();
+        check_fractional_millisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::future_wait_for(fut, std::chrono::microseconds(1900), condition);
+        });
+    }
+
+    SECTION("future_wait_until") {
+        std::promise<int> p;
+        auto fut = p.get_future();
+        check_fractional_millisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::microseconds(1900), condition);
+        });
+    }
+
+    SECTION("shared_future_wait_for") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        check_fractional_millisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_for(fut, std::chrono::microseconds(1900), condition);
+        });
+    }
+
+    SECTION("shared_future_wait_until") {
+        std::promise<int> p;
+        auto fut = p.get_future().share();
+        check_fractional_millisecond_timeout([&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::microseconds(1900), condition);
+        });
+    }
+
+    SECTION("shared_future_watcher::wait_until") {
+        std::promise<int> p;
+        shared_future_watcher<int> watcher;
+        watcher.set_future(p.get_future().share());
+        check_fractional_millisecond_timeout([&](auto& condition) {
+            return watcher.wait_until(
+                std::chrono::steady_clock::now() + std::chrono::microseconds(1900), condition);
+        });
+    }
+
+    SECTION("shared_future_watcher::wait_for") {
+        std::promise<int> p;
+        shared_future_watcher<int> watcher;
+        watcher.set_future(p.get_future().share());
+        check_fractional_millisecond_timeout([&](auto& condition) {
+            return watcher.wait_for(std::chrono::microseconds(1900), condition);
+        });
+    }
+}
+
+TEST_CASE("conditional wait is ready when the future completes just before a sub-millisecond deadline", "[future_watcher][precision]")
+{
+    SECTION("future_wait_for") {
+        delayed_fulfiller fulfiller(std::chrono::microseconds(600));
+        auto fut = fulfiller.future();
+        check_ready_before_deadline(fulfiller, [&](auto& condition) {
+            return mmupp::thrd::future_wait_for(fut, std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("future_wait_until") {
+        delayed_fulfiller fulfiller(std::chrono::microseconds(600));
+        auto fut = fulfiller.future();
+        check_ready_before_deadline(fulfiller, [&](auto& condition) {
+            return mmupp::thrd::future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_wait_for") {
+        delayed_fulfiller fulfiller(std::chrono::microseconds(600));
+        auto fut = fulfiller.future().share();
+        check_ready_before_deadline(fulfiller, [&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_for(fut, std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_wait_until") {
+        delayed_fulfiller fulfiller(std::chrono::microseconds(600));
+        auto fut = fulfiller.future().share();
+        check_ready_before_deadline(fulfiller, [&](auto& condition) {
+            return mmupp::thrd::shared_future_wait_until(
+                fut, std::chrono::steady_clock::now() + std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_watcher::wait_until") {
+        delayed_fulfiller fulfiller(std::chrono::microseconds(600));
+        shared_future_watcher<int> watcher;
+        watcher.set_future(fulfiller.future().share());
+        check_ready_before_deadline(fulfiller, [&](auto& condition) {
+            return watcher.wait_until(
+                std::chrono::steady_clock::now() + std::chrono::microseconds(900), condition);
+        });
+    }
+
+    SECTION("shared_future_watcher::wait_for") {
+        delayed_fulfiller fulfiller(std::chrono::microseconds(600));
+        shared_future_watcher<int> watcher;
+        watcher.set_future(fulfiller.future().share());
+        check_ready_before_deadline(fulfiller, [&](auto& condition) {
+            return watcher.wait_for(std::chrono::microseconds(900), condition);
+        });
+    }
+}

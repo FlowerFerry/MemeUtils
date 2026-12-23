@@ -108,12 +108,18 @@ set(SOURCES
     test_yyjson_number.cpp
     test_rapidjson_to_yyjson.cpp
     test_rec_dir_path.cpp
-    test_rec_dir_path_win.cpp
     test_include_span2d.cpp
     test_include_dispatcher.cpp
     test_include_yyjson_number.cpp
     test_service.cpp
 )
+
+if(WIN32)
+    # Windows-only tests: runs against the Win32 fallback path with mocks for the
+    # Win32/mego lookup functions.  The file also guards its body with
+    # #if defined(_WIN32) so non-Windows builds stay unaffected.
+    list(APPEND SOURCES test_rec_dir_path_win.cpp)
+endif()
 
 add_executable(${PROJECT_NAME} ${SOURCES})
 

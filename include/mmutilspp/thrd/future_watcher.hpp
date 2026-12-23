@@ -165,8 +165,9 @@ namespace detail {
 
     // Polls fut.wait_for(slice) in a loop up to total_timeout, calling
     // condition() after each slice. Returns ready if fulfilled, timeout otherwise.
-    // The duration type stays generic so an exact timeout such as 1500 us is
-    // not truncated to whole milliseconds by the helper.
+    // The remaining time keeps the clock's full precision so an exact timeout
+    // such as 1500 us is not truncated to whole milliseconds; it is only capped
+    // by the 50 ms poll slice.
     template <typename Fut, typename Duration, typename Cond>
     std::future_status poll_future_for(Fut& fut, const Duration& total_timeout,
                                        Cond&& condition)
@@ -179,8 +180,10 @@ namespace detail {
             if (now >= deadline)
                 break;
 
-            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-            auto slice = (remaining < conditional_poll_slice) ? remaining : conditional_poll_slice;
+            auto remaining = deadline - now;
+            auto slice = (remaining < conditional_poll_slice)
+                ? remaining
+                : std::chrono::duration_cast<decltype(remaining)>(conditional_poll_slice);
 
             auto status = fut.wait_for(slice);
             if (status == std::future_status::ready)
@@ -288,13 +291,11 @@ public:
         if (!f_.valid())
             return std::future_status::ready;
 
-        // Same conversion the free future_wait_until() already performs:
-        // turn the absolute deadline into a relative duration and let the
-        // helper count it down on steady_clock.
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            timeout_time - Clock::now());
+        // Turn the absolute deadline into a relative duration and let the
+        // helper count it down on steady_clock, keeping the duration precision.
+        auto remaining = timeout_time - Clock::now();
         if (remaining.count() <= 0)
-            remaining = std::chrono::milliseconds(0);
+            remaining = remaining.zero();
         return detail::poll_future_for(
             f_, remaining, std::forward<Func>(condition));
     }
@@ -382,7 +383,7 @@ std::future_status future_wait_for(
         return std::future_status::ready;
     return detail::poll_future_for(
         fut,
-        std::chrono::duration_cast<std::chrono::milliseconds>(timeout_duration),
+        timeout_duration,
         std::forward<Func>(condition));
 }
 
@@ -394,10 +395,9 @@ std::future_status future_wait_until(
 {
     if (!fut.valid())
         return std::future_status::ready;
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        timeout_time - Clock::now());
+    auto remaining = timeout_time - Clock::now();
     if (remaining.count() <= 0)
-        remaining = std::chrono::milliseconds(0);
+        remaining = remaining.zero();
     return detail::poll_future_for(fut, remaining,
                                    std::forward<Func>(condition));
 }
@@ -414,7 +414,7 @@ std::future_status shared_future_wait_for(
         return std::future_status::ready;
     return detail::poll_future_for(
         fut,
-        std::chrono::duration_cast<std::chrono::milliseconds>(timeout_duration),
+        timeout_duration,
         std::forward<Func>(condition));
 }
 
@@ -426,10 +426,9 @@ std::future_status shared_future_wait_until(
 {
     if (!fut.valid())
         return std::future_status::ready;
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        timeout_time - Clock::now());
+    auto remaining = timeout_time - Clock::now();
     if (remaining.count() <= 0)
-        remaining = std::chrono::milliseconds(0);
+        remaining = remaining.zero();
     return detail::poll_future_for(fut, remaining,
                                    std::forward<Func>(condition));
 }
