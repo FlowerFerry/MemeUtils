@@ -2,7 +2,9 @@
 #include <catch2/catch_approx.hpp>
 #include <mmutilspp/openext/yyjson/number.h>
 #include <yyjson.h>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 
 // RAII wrapper for yyjson_doc.
@@ -129,4 +131,46 @@ TEST_CASE("get_num_with_default explicit length beyond NUL matches", "[yyjson_nu
     // NUL inside the key buffer, length covers only "abc"
     const char key[] = { 'a', 'b', 'c', '\0', 'X' };
     CHECK(get_num_with_default(d.root(), key, 3, 0) == 9);
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit integer precision (no double round-trip)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("get_num_with_default preserves 64-bit integer precision", "[yyjson_number]") {
+    doc_guard d{ R"({"a":9007199254740991,"b":9007199254740993,"c":-9007199254740993,"d":18446744073709551615,"e":9223372036854775807,"f":-9223372036854775808})" };
+    REQUIRE(d.root());
+    CHECK(get_num_with_default<int64_t>(d.root(), "a", -1, 0) == INT64_C(9007199254740991));
+    CHECK(get_num_with_default<int64_t>(d.root(), "b", -1, 0) == INT64_C(9007199254740993));
+    CHECK(get_num_with_default<int64_t>(d.root(), "c", -1, 0) == -INT64_C(9007199254740993));
+    CHECK(get_num_with_default<uint64_t>(d.root(), "d", -1, 0) == std::numeric_limits<uint64_t>::max());
+    CHECK(get_num_with_default<int64_t>(d.root(), "e", -1, 0) == std::numeric_limits<int64_t>::max());
+    CHECK(get_num_with_default<int64_t>(d.root(), "f", -1, 0) == std::numeric_limits<int64_t>::min());
+}
+
+TEST_CASE("get_num_with_default parses 64-bit integer strings exactly", "[yyjson_number]") {
+    doc_guard d{ R"({"a":"9007199254740993","b":"-9007199254740993","c":"18446744073709551615","d":"9223372036854775807","e":"-9223372036854775808"})" };
+    REQUIRE(d.root());
+    CHECK(get_num_with_default<int64_t>(d.root(), "a", -1, 0) == INT64_C(9007199254740993));
+    CHECK(get_num_with_default<int64_t>(d.root(), "b", -1, 0) == -INT64_C(9007199254740993));
+    CHECK(get_num_with_default<uint64_t>(d.root(), "c", -1, 0) == std::numeric_limits<uint64_t>::max());
+    CHECK(get_num_with_default<int64_t>(d.root(), "d", -1, 0) == std::numeric_limits<int64_t>::max());
+    CHECK(get_num_with_default<int64_t>(d.root(), "e", -1, 0) == std::numeric_limits<int64_t>::min());
+}
+
+TEST_CASE("get_num_with_default out-of-range integer conversion uses static_cast", "[yyjson_number]") {
+    doc_guard d{ R"({"a":18446744073709551615,"b":-9223372036854775808})" };
+    REQUIRE(d.root());
+    CHECK(get_num_with_default<int64_t>(d.root(), "a", -1, 0)
+        == static_cast<int64_t>(std::numeric_limits<uint64_t>::max()));
+    CHECK(get_num_with_default<uint64_t>(d.root(), "b", -1, 0)
+        == static_cast<uint64_t>(std::numeric_limits<int64_t>::min()));
+}
+
+TEST_CASE("get_num_with_default integer targets keep stod fallback for non-integer strings", "[yyjson_number]") {
+    doc_guard d{ R"({"a":"3.9","b":"1e3","c":"abc"})" };
+    REQUIRE(d.root());
+    CHECK(get_num_with_default<int>(d.root(), "a", -1, 0) == 3);
+    CHECK(get_num_with_default<int>(d.root(), "b", -1, 0) == 1000);
+    CHECK_THROWS_AS(get_num_with_default<int>(d.root(), "c", -1, 0), std::invalid_argument);
 }
