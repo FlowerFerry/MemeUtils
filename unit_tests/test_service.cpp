@@ -133,6 +133,11 @@ bool has_state(const std::vector<DWORD>& _states, DWORD _state)
     return std::find(_states.begin(), _states.end(), _state) != _states.end();
 }
 
+size_t count_state(const std::vector<DWORD>& _states, DWORD _state)
+{
+    return static_cast<size_t>(std::count(_states.begin(), _states.end(), _state));
+}
+
 bool wait_until(const std::atomic<bool>& _flag, int _timeout_ms = 3000)
 {
     const auto deadline =
@@ -691,6 +696,346 @@ TEST_CASE("service stop request while start is pending blocks late RUNNING", "[s
     CHECK(states_after.size() == states.size());
     CHECK(started_count.load() == 0);
     CHECK_FALSE(static_cast<bool>(run_result));
+}
+
+TEST_CASE("stop phase runs stop_req then stop_pending then stopped and reports STOPPED once", "[service]") {
+    service_env env;
+    auto& svc = env.svc;
+
+    std::atomic<bool> stop_flag{ false };
+    std::atomic<bool> pending_finished{ false };
+    std::atomic<bool> pending_before_stopped{ false };
+    std::mutex order_mtx;
+    std::vector<int> order;
+    auto record = [&](int _id) {
+        std::lock_guard<std::mutex> lock(order_mtx);
+        order.push_back(_id);
+    };
+
+    svc.on_loop([&] {
+        while (!stop_flag.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return mgpp::err{};
+    });
+    svc.on_stop_req([&] {
+        record(1);
+        stop_flag.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+    svc.on_stop_pending([&](service::pending_progress&) {
+        record(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        pending_finished.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+    svc.on_stopped([&] {
+        record(3);
+        pending_before_stopped.store(pending_finished.load(std::memory_order_acquire));
+        return mgpp::err{};
+    });
+
+    mgpp::err run_result;
+    std::thread runner([&] { run_result = svc.run(); });
+    REQUIRE(scm().wait_for(SERVICE_RUNNING));
+    REQUIRE(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    runner.join();
+
+    auto states = scm().state_list();
+    auto exit_codes = scm().exit_code_list();
+    CHECK(count_state(states, SERVICE_STOPPED) == 1);
+    REQUIRE(!states.empty());
+    CHECK(states.back() == SERVICE_STOPPED);
+    CHECK(exit_codes.back() == NO_ERROR);
+    CHECK_FALSE(static_cast<bool>(run_result));
+    CHECK(pending_before_stopped.load());
+    REQUIRE(order.size() == 3);
+    CHECK(order[0] == 1);
+    CHECK(order[1] == 2);
+    CHECK(order[2] == 3);
+}
+
+TEST_CASE("stop_pending error fails run and reports STOPPED once", "[service]") {
+    service_env env;
+    auto& svc = env.svc;
+
+    std::atomic<bool> stop_flag{ false };
+    std::atomic<int> stop_req_count{ 0 };
+    std::atomic<int> pending_count{ 0 };
+    std::atomic<int> stopped_count{ 0 };
+    std::mutex order_mtx;
+    std::vector<int> order;
+    auto record = [&](int _id) {
+        std::lock_guard<std::mutex> lock(order_mtx);
+        order.push_back(_id);
+    };
+
+    svc.on_loop([&] {
+        while (!stop_flag.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return mgpp::err{};
+    });
+    svc.on_stop_req([&] {
+        stop_req_count.fetch_add(1);
+        record(1);
+        stop_flag.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+    svc.on_stop_pending([&](service::pending_progress&) {
+        pending_count.fetch_add(1);
+        record(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return mgpp::err{ MGEC__ERR, "stop pending failed" };
+    });
+    svc.on_stopped([&] {
+        stopped_count.fetch_add(1);
+        record(3);
+        return mgpp::err{};
+    });
+
+    mgpp::err run_result;
+    std::thread runner([&] { run_result = svc.run(); });
+    REQUIRE(scm().wait_for(SERVICE_RUNNING));
+    REQUIRE(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    runner.join();
+
+    auto states = scm().state_list();
+    auto exit_codes = scm().exit_code_list();
+    CHECK(count_state(states, SERVICE_STOPPED) == 1);
+    REQUIRE(!states.empty());
+    CHECK(states.back() == SERVICE_STOPPED);
+    CHECK(exit_codes.back() != NO_ERROR);
+    CHECK(static_cast<bool>(run_result));
+    CHECK(stop_req_count.load() == 1);
+    CHECK(pending_count.load() == 1);
+    CHECK(stopped_count.load() == 0);
+    REQUIRE(order.size() == 2);
+    CHECK(order[0] == 1);
+    CHECK(order[1] == 2);
+}
+
+TEST_CASE("stop_pending exception fails run and reports STOPPED once", "[service]") {
+    service_env env;
+    auto& svc = env.svc;
+
+    std::atomic<bool> stop_flag{ false };
+    std::atomic<int> pending_count{ 0 };
+    std::atomic<int> stopped_count{ 0 };
+
+    svc.on_loop([&] {
+        while (!stop_flag.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return mgpp::err{};
+    });
+    svc.on_stop_req([&] {
+        stop_flag.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+    svc.on_stop_pending([&](service::pending_progress&) -> mgpp::err {
+        pending_count.fetch_add(1);
+        throw std::runtime_error("stop boom");
+    });
+    svc.on_stopped([&] {
+        stopped_count.fetch_add(1);
+        return mgpp::err{};
+    });
+
+    mgpp::err run_result;
+    std::thread runner([&] { run_result = svc.run(); });
+    REQUIRE(scm().wait_for(SERVICE_RUNNING));
+    REQUIRE(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    runner.join();
+
+    auto states = scm().state_list();
+    auto exit_codes = scm().exit_code_list();
+    CHECK(pending_count.load() == 1);
+    CHECK(stopped_count.load() == 0);
+    CHECK(count_state(states, SERVICE_STOPPED) == 1);
+    REQUIRE(!states.empty());
+    CHECK(states.back() == SERVICE_STOPPED);
+    CHECK(exit_codes.back() != NO_ERROR);
+    CHECK(static_cast<bool>(run_result));
+}
+
+TEST_CASE("stop_pending timeout fails run and reports STOPPED once", "[service]") {
+    service_env env;
+    auto& svc = env.svc;
+
+    std::promise<void> gate;
+    auto gate_future = gate.get_future().share();
+    std::atomic<bool> stop_flag{ false };
+    std::atomic<bool> pending_started{ false };
+    std::atomic<bool> pending_returned{ false };
+    std::atomic<int> pending_count{ 0 };
+
+    svc.on_loop([&] {
+        while (!stop_flag.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return mgpp::err{};
+    });
+    svc.on_stop_req([&] {
+        stop_flag.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+    svc.on_stop_pending([&](service::pending_progress&) {
+        pending_count.fetch_add(1);
+        pending_started.store(true, std::memory_order_release);
+        gate_future.wait();
+        pending_returned.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+
+    std::atomic<bool> run_done{ false };
+    mgpp::err run_result;
+    std::thread runner([&] {
+        run_result = svc.run();
+        run_done.store(true, std::memory_order_release);
+    });
+    REQUIRE(scm().wait_for(SERVICE_RUNNING));
+    REQUIRE(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    const bool finished = wait_until(run_done, 3000);
+    if (!finished)
+        stop_flag.store(true, std::memory_order_release);
+    runner.join();
+    REQUIRE(finished);
+    REQUIRE(pending_started.load());
+
+    auto states = scm().state_list();
+    auto exit_codes = scm().exit_code_list();
+    CHECK(pending_count.load() == 1);
+    CHECK(count_state(states, SERVICE_STOPPED) == 1);
+    REQUIRE(!states.empty());
+    CHECK(states.back() == SERVICE_STOPPED);
+    CHECK(exit_codes.back() != NO_ERROR);
+    CHECK(static_cast<bool>(run_result));
+    CHECK(run_result.code() == MGEC__TIMEDOUT);
+
+    gate.set_value();
+    wait_until(pending_returned, 2000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto states_after = scm().state_list();
+    CHECK(count_state(states_after, SERVICE_STOPPED) == 1);
+    CHECK(states_after.size() == states.size());
+    CHECK(pending_returned.load());
+}
+
+TEST_CASE("repeated STOP requests share the stop task and publish STOPPED once", "[service]") {
+    service_env env;
+    auto& svc = env.svc;
+
+    std::promise<void> gate;
+    auto gate_future = gate.get_future().share();
+    std::atomic<bool> gate_released{ false };
+    auto release_gate = [&] {
+        bool expected = false;
+        if (gate_released.compare_exchange_strong(expected, true))
+            gate.set_value();
+    };
+    std::atomic<bool> stop_flag{ false };
+    std::atomic<int> stop_req_count{ 0 };
+    std::atomic<int> pending_count{ 0 };
+    std::atomic<bool> pending_started{ false };
+
+    svc.on_loop([&] {
+        while (!stop_flag.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return mgpp::err{};
+    });
+    svc.on_stop_req([&] {
+        stop_req_count.fetch_add(1);
+        stop_flag.store(true, std::memory_order_release);
+        return mgpp::err{};
+    });
+    svc.on_stop_pending([&](service::pending_progress&) {
+        const int n = pending_count.fetch_add(1);
+        if (n == 0) {
+            pending_started.store(true, std::memory_order_release);
+            gate_future.wait();
+        }
+        return mgpp::err{};
+    });
+
+    mgpp::err run_result;
+    std::thread runner([&] { run_result = svc.run(); });
+    REQUIRE(scm().wait_for(SERVICE_RUNNING));
+    REQUIRE(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    REQUIRE(wait_until(pending_started, 2000));
+
+    std::atomic<bool> second_done{ false };
+    DWORD second_rc = 0;
+    std::thread second([&] {
+        second_rc = scm().invoke_ctrl(SERVICE_CONTROL_SHUTDOWN);
+        second_done.store(true, std::memory_order_release);
+    });
+    const bool second_returned = wait_until(second_done, 500);
+    if (!second_returned)
+        release_gate();
+    second.join();
+    CHECK(second_returned);
+    CHECK(second_rc == NO_ERROR);
+    CHECK(stop_req_count.load() == 1);
+    CHECK(pending_count.load() == 1);
+
+    release_gate();
+    runner.join();
+
+    auto states = scm().state_list();
+    auto exit_codes = scm().exit_code_list();
+    CHECK(count_state(states, SERVICE_STOPPED) == 1);
+    REQUIRE(!states.empty());
+    CHECK(states.back() == SERVICE_STOPPED);
+    CHECK(exit_codes.back() == NO_ERROR);
+    CHECK_FALSE(static_cast<bool>(run_result));
+    CHECK(pending_count.load() == 1);
+
+    const size_t state_count_before = states.size();
+    CHECK(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    CHECK(scm().state_list().size() == state_count_before);
+}
+
+TEST_CASE("stop_req error fails run and reports STOPPED once", "[service]") {
+    service_env env;
+    auto& svc = env.svc;
+
+    std::atomic<bool> loop_release{ false };
+    std::atomic<int> stop_req_count{ 0 };
+    std::atomic<int> stopped_count{ 0 };
+
+    svc.on_loop([&] {
+        while (!loop_release.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return mgpp::err{};
+    });
+    svc.on_stop_req([&] {
+        stop_req_count.fetch_add(1);
+        return mgpp::err{ MGEC__ERR, "stop_req failed" };
+    });
+    svc.on_stopped([&] {
+        stopped_count.fetch_add(1);
+        return mgpp::err{};
+    });
+
+    std::atomic<bool> run_done{ false };
+    mgpp::err run_result;
+    std::thread runner([&] {
+        run_result = svc.run();
+        run_done.store(true, std::memory_order_release);
+    });
+    REQUIRE(scm().wait_for(SERVICE_RUNNING));
+    REQUIRE(scm().invoke_ctrl(SERVICE_CONTROL_STOP) == NO_ERROR);
+    loop_release.store(true, std::memory_order_release);
+    const bool finished = wait_until(run_done, 3000);
+    runner.join();
+    REQUIRE(finished);
+
+    auto states = scm().state_list();
+    auto exit_codes = scm().exit_code_list();
+    CHECK(stop_req_count.load() == 1);
+    CHECK(stopped_count.load() == 0);
+    CHECK(count_state(states, SERVICE_STOPPED) == 1);
+    REQUIRE(!states.empty());
+    CHECK(states.back() == SERVICE_STOPPED);
+    CHECK(exit_codes.back() != NO_ERROR);
+    CHECK(static_cast<bool>(run_result));
 }
 
 #endif // _WIN32

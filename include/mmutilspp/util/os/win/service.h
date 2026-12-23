@@ -306,20 +306,14 @@ private:
         mgpp::err result = _result;
         if (!result && start_error_)
             result = start_error_;
-        service_result_ = result;
+        if (result && !service_result_)
+            service_result_ = result;
+        if (terminal_reported_)
+            return;
+        terminal_reported_ = true;
         __win_svc_report_status(
             service_status_handle_, SERVICE_STOPPED,
-            result ? ERROR_INVALID_FUNCTION : NO_ERROR, 0, service_status_);
-    }
-
-    //! Caller must hold mutex_.  Reports SERVICE_STOPPED from control-handler
-    //! failure paths that do not carry an mgpp::err result.
-    inline void __report_stopped_status_locked(DWORD _exit_code)
-    {
-        start_state_ = start_state_e::stopped;
-        is_stopping_ = true;
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOPPED, _exit_code, 0, service_status_);
+            service_result_ ? ERROR_INVALID_FUNCTION : NO_ERROR, 0, service_status_);
     }
 
     void __log(mmupp::log::level _lvl, const memepp::string_view& _msg) const
@@ -374,8 +368,14 @@ private:
     mgpp::err start_error_;
     mgpp::err service_result_;
     //! True while a control-handler stop flow has not finished publishing its
-    //! stop_pending future yet.  Guarded by mutex_.
+    //! stop completion signal and thread yet.  Guarded by mutex_.
     bool stop_flow_active_ = false;
+    //! True once a STOP/SHUTDOWN request was accepted; repeated requests share
+    //! that stop task.  Guarded by mutex_.
+    bool stop_requested_ = false;
+    //! True once the terminal SERVICE_STOPPED state was published.  Guarded by
+    //! mutex_.
+    bool terminal_reported_ = false;
     std::condition_variable stop_flow_cv_;
     int start_pending_timeout_ms_ = default_service_timeout_ms; // Default timeout for service start pending
     int stop_pending_timeout_ms_  = default_service_timeout_ms;  // Default timeout for service stop
@@ -732,6 +732,8 @@ inline mgpp::err service::run()
     service_result_ = {};
     start_error_ = {};
     stop_flow_active_ = false;
+    stop_requested_ = false;
+    terminal_reported_ = false;
     locker.unlock();
 
     is_stopping_ = false;
@@ -829,6 +831,8 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
     start_error_ = {};
     service_result_ = {};
     stop_flow_active_ = false;
+    stop_requested_ = false;
+    terminal_reported_ = false;
     locker.unlock();
 
 	service_status_handle_ = RegisterServiceCtrlHandlerExW(
@@ -924,12 +928,23 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
         if (locker.owns_lock()) {
             locker.unlock();
         }
-        if (stop_thread_.joinable()) {
-            stop_thread_.join();
+
+        // Take ownership of a still-pending stop thread under the lock, then
+        // join it outside the lock.  Normally the main flow already consumed
+        // both objects before reaching this cleanup.
+        std::thread to_join;
+        {
+            std::unique_lock lk{mutex_};
+            if (stop_thread_.joinable()) {
+                to_join = std::move(stop_thread_);
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
         }
         {
-            std::unique_lock lk{mutex_, std::try_to_lock};
-            stop_future_ = std::future<mgpp::err>{}; // Clear the future
+            std::unique_lock lk{mutex_};
+            stop_future_ = std::future<mgpp::err>{};
         }
     });
 
@@ -967,18 +982,24 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
     }
 
     std::future<mgpp::err> fut;
+    std::thread stop_thread_to_join;
     {
         std::unique_lock lk{mutex_};
-        // A stop control that just unblocked loop_fn_ may still be setting up
-        // its stop_pending future: wait for it so the terminal STOPPED status
-        // is only reported after the stop callbacks finish.
+        // A stop control that just unblocked loop_fn_ may still be publishing
+        // its stop completion signal and thread: wait for that first.
         stop_flow_cv_.wait(lk, [this] { return !stop_flow_active_; });
         if (stop_future_.valid()) {
             fut = std::move(stop_future_);
         }
+        if (stop_thread_.joinable()) {
+            stop_thread_to_join = std::move(stop_thread_);
+        }
     }
     if (fut.valid()) {
         result = fut.get(); // Wait for stop request to complete
+    }
+    if (stop_thread_to_join.joinable()) {
+        stop_thread_to_join.join();
     }
     if (result) {
         report_event(service_name, event_level_e::error, 
@@ -1040,72 +1061,80 @@ inline DWORD service::__on_win_svc_ctrl_handler(
         auto service_name = service_name_;
         auto stop_pending_timeout = stop_pending_timeout_ms_;
         // Entering the stop flow: the start thread must not publish
-        // SERVICE_RUNNING anymore, and the main thread waits for this flow to
-        // publish its stop_pending future before reporting STOPPED.
+        // SERVICE_RUNNING anymore.
         __latch_start_stopped_locked();
         is_stopping_ = true;
+
+        if (stop_requested_) {
+            // Repeated STOP/SHUTDOWN requests share the existing stop task.
+            // Only refresh STOP_PENDING while the final state is not out yet.
+            if (!terminal_reported_) {
+                __win_svc_report_status(
+                    service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
+            }
+            return NO_ERROR;
+        }
+        stop_requested_ = true;
+
+        // Publish the stop completion signal before stop_req_fn_() can unblock
+        // the main loop, so the main thread never observes a half-built stop
+        // flow.  The task itself starts only after stop_req_fn_() returned, so
+        // the order (signal the loop, then run stop_pending) is preserved.
+        auto stop_promise = std::make_shared<std::promise<mgpp::err>>();
+        stop_future_ = stop_promise->get_future();
         stop_flow_active_ = true;
-		__win_svc_report_status(
+        __win_svc_report_status(
             service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
         locker.unlock();
-			// Signal the service to stop.
-		try {
-            mgpp::err result;
+
+        // Signal the service to stop.
+        mgpp::err stop_req_result;
+        try {
             if (stop_req_fn_)
-			    result = stop_req_fn_();
+                stop_req_result = stop_req_fn_();
             else {
                 report_event(service_name, event_level_e::info, 
                     L"In service::__on_win_svc_ctrl_handler, stop_req callback is not set");
             }
-            if (result) {
-                report_event(service_name, event_level_e::error, 
-                    L"In service::__on_win_svc_ctrl_handler, stop_req callback returned error");
-                locker.lock();
-                __report_stopped_status_locked(ERROR_INVALID_FUNCTION);
-                stop_flow_active_ = false;
-                stop_flow_cv_.notify_all();
-                return NO_ERROR;
-            }
-		}
-		catch (...) {
-			report_event(service_name, event_level_e::error, 
+        }
+        catch (...) {
+            report_event(service_name, event_level_e::error, 
                 L"In service::__on_win_svc_ctrl_handler, stop_req callback throw exception");
+            stop_req_result = { MGEC__ERR, "Exception in stop_req callback" };
+        }
+
+        if (stop_req_result) {
+            report_event(service_name, event_level_e::error, 
+                L"In service::__on_win_svc_ctrl_handler, stop_req callback returned error");
+            try { stop_promise->set_value(stop_req_result); } catch (...) {}
             locker.lock();
-			__report_stopped_status_locked(ERROR_INVALID_FUNCTION);
+            __report_terminal_stopped_locked(stop_req_result);
             stop_flow_active_ = false;
             stop_flow_cv_.notify_all();
-			return NO_ERROR;
-		}
+            return NO_ERROR;
+        }
 
         locker.lock();
         __win_svc_report_status(
             service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
         locker.unlock();
-
-        std::packaged_task<mgpp::err()> stop_task{ [this, service_name]() {
+        std::thread stop_thread{ [this, service_name, stop_promise]() {
+            mgpp::err stop_result;
             try {
-                return __on_stop_pending();
+                stop_result = __on_stop_pending();
             } catch (...) {
                 report_event(service_name, event_level_e::error, 
                     L"In service::__on_win_svc_ctrl_handler, stop pending callback throw exception");
-                return mgpp::err{ MGEC__ERR, "Exception in stop pending callback" };
+                stop_result = { MGEC__ERR, "Exception in stop pending callback" };
             }
+            try { stop_promise->set_value(std::move(stop_result)); } catch (...) {}
         } };
-        // A second STOP/SHUTDOWN can arrive while the previous stop thread is
-        // still joinable, and assigning over a joinable std::thread calls
-        // std::terminate.  Join it first -- outside mutex_, because the stop
-        // thread locks mutex_ as its first action and joining under the lock
-        // would deadlock.
-        if (stop_thread_.joinable()) {
-            stop_thread_.join();
-        }
 
         {
             std::unique_lock lk{mutex_};
-            stop_future_ = stop_task.get_future();
-            stop_thread_ = std::thread([task = std::move(stop_task)]() mutable {
-                task();
-            });
+            // Transfer thread ownership under the lock; the main flow takes it
+            // out again and joins it outside the lock.
+            stop_thread_ = std::move(stop_thread);
             stop_flow_active_ = false;
         }
         stop_flow_cv_.notify_all();
