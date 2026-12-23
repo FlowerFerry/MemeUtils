@@ -107,6 +107,7 @@ set(SOURCES
     test_yyjson_number.cpp
     test_rapidjson_to_yyjson.cpp
     test_rec_dir_path.cpp
+    test_rec_dir_path_win.cpp
     test_include_span2d.cpp
     test_include_dispatcher.cpp
     test_include_yyjson_number.cpp
