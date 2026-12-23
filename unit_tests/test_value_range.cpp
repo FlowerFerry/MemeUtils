@@ -2,6 +2,7 @@
 #include <catch2/catch_tostring.hpp>
 #include <catch2/catch_approx.hpp>
 #include <mmutilspp/numeric/value_range.h>
+#include <cstdint>
 #include <limits>
 
 using mmupp::numeric::value_range;
@@ -692,4 +693,87 @@ TEST_CASE("value_range range_size uses unsigned diff for int extremes", "[value_
     value_range<int> wide(std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
     value_range<int> small_(0, 1);
     CHECK(small_ < wide);
+}
+
+TEST_CASE("value_range try_divide by -1 keeps floating point min exact", "[value_range]") {
+    // std::numeric_limits<T>::min() is the smallest positive normal for the
+    // floating point types, so dividing it by -1 must stay exact. The integer
+    // INT_MIN / -1 saturation guard must not be applied to float, double or
+    // long double.
+    {
+        const float mn = std::numeric_limits<float>::min();
+        value_range<float> r;
+        CHECK(try_divide(value_range<float>(mn, mn), value_range<float>(-1.0f, -1.0f), r));
+        CHECK(r.min() == -mn);
+        CHECK(r.max() == -mn);
+    }
+    {
+        const double mn = std::numeric_limits<double>::min();
+        value_range<double> r;
+        CHECK(try_divide(value_range<double>(mn, mn), value_range<double>(-1.0, -1.0), r));
+        CHECK(r.min() == -mn);
+        CHECK(r.max() == -mn);
+    }
+    {
+        const long double mn = std::numeric_limits<long double>::min();
+        value_range<long double> r;
+        CHECK(try_divide(value_range<long double>(mn, mn), value_range<long double>(-1.0L, -1.0L), r));
+        CHECK(r.min() == -mn);
+        CHECK(r.max() == -mn);
+    }
+}
+
+TEST_CASE("value_range try_divide on a floating range touching min() stays exact", "[value_range]") {
+    // A range whose lower bound is numeric_limits<T>::min() used to hit the
+    // INT_MIN / -1 clamp on that corner and report the whole positive extent.
+    const double mn = std::numeric_limits<double>::min();
+    value_range<double> r;
+    CHECK(try_divide(value_range<double>(mn, 1.0), value_range<double>(-1.0, -1.0), r));
+    CHECK(r.min() == -1.0);
+    CHECK(r.max() == -mn);
+}
+
+TEST_CASE("value_range comparison on small signed types uses the true range width", "[value_range]") {
+    // range_diff() computes the unsigned difference in a type narrower than int,
+    // so the operands are promoted to int; a range that straddles zero used to
+    // yield a negative width (2 - 65536 for short) and lose every comparison.
+    value_range<short> wide_s(static_cast<short>(-1), static_cast<short>(1));    // width 2
+    value_range<short> narrow_s(static_cast<short>(0), static_cast<short>(1));   // width 1
+    CHECK(wide_s > narrow_s);
+    CHECK(narrow_s < wide_s);
+    CHECK(wide_s >= narrow_s);
+    CHECK(narrow_s <= wide_s);
+    CHECK_FALSE(wide_s < narrow_s);
+    CHECK_FALSE(wide_s == narrow_s);
+
+    value_range<int16_t> wide16(static_cast<int16_t>(-1), static_cast<int16_t>(1));
+    value_range<int16_t> narrow16(static_cast<int16_t>(0), static_cast<int16_t>(1));
+    CHECK(wide16 > narrow16);
+    CHECK(narrow16 < wide16);
+
+    value_range<int8_t> wide8(static_cast<int8_t>(-1), static_cast<int8_t>(1));
+    value_range<int8_t> narrow8(static_cast<int8_t>(0), static_cast<int8_t>(1));
+    CHECK(wide8 > narrow8);
+    CHECK(narrow8 < wide8);
+
+    // Cross-zero ranges compared with non-negative ranges.
+    CHECK(value_range<int16_t>(static_cast<int16_t>(-1000), static_cast<int16_t>(1000)) >
+          value_range<int16_t>(static_cast<int16_t>(0), static_cast<int16_t>(500)));
+    CHECK(value_range<int8_t>(static_cast<int8_t>(-100), static_cast<int8_t>(100)) >
+          value_range<int8_t>(static_cast<int8_t>(0), static_cast<int8_t>(50)));
+
+    // Full extremes must be wider than any non-negative range.
+    value_range<int16_t> full16(std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::max());
+    CHECK(full16 > value_range<int16_t>(static_cast<int16_t>(0), static_cast<int16_t>(1)));
+    CHECK(full16 > value_range<int16_t>(static_cast<int16_t>(0), std::numeric_limits<int16_t>::max()));
+
+    value_range<int8_t> full8(std::numeric_limits<int8_t>::min(), std::numeric_limits<int8_t>::max());
+    CHECK(full8 > value_range<int8_t>(static_cast<int8_t>(0), static_cast<int8_t>(1)));
+    CHECK(full8 > value_range<int8_t>(static_cast<int8_t>(0), std::numeric_limits<int8_t>::max()));
+
+    // Wider signed types and small unsigned types remain correct.
+    CHECK(value_range<int32_t>(static_cast<int32_t>(-1), static_cast<int32_t>(1)) >
+          value_range<int32_t>(static_cast<int32_t>(0), static_cast<int32_t>(1)));
+    CHECK(value_range<uint16_t>(static_cast<uint16_t>(0), static_cast<uint16_t>(65535)) >
+          value_range<uint16_t>(static_cast<uint16_t>(0), static_cast<uint16_t>(100)));
 }

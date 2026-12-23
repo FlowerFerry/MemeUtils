@@ -7,6 +7,7 @@
 
 #include <stdexcept>
 #include <type_traits>
+#include <limits>
 
 namespace mmupp {
 namespace util {
@@ -90,9 +91,9 @@ struct span2d
         if (_x >= x_size_ || _y >= y_size_)
             throw std::out_of_range("span2d: index out of range");
         if (layout_ == storage_layout::x_major)
-            return data_[_x * y_size_ + _y] * coefficient_ + offset_;
+            return transformed(data_[_x * y_size_ + _y]);
         else
-            return data_[_y * x_size_ + _x] * coefficient_ + offset_;
+            return transformed(data_[_y * x_size_ + _x]);
     }
 
     inline mutable_value_type x_at(std::size_t _x) const
@@ -120,6 +121,32 @@ struct span2d
     inline void set_y_axis(const axis_info& _y_axis) noexcept { y_axis_ = _y_axis; }
 
 private:
+    // Applies the coefficient / offset transform to one stored element. For an
+    // integral value type the unit transform (coefficient 1.0, offset 0) returns
+    // the element untouched, so samples wider than the 53-bit double mantissa
+    // keep every bit instead of being routed through double. Any other integral
+    // transform is evaluated in double and clamped to the value type's range:
+    // converting an out-of-range double back to an integer is undefined
+    // behaviour, and saturation gives a defined answer.
+    inline mutable_value_type transformed(const mutable_value_type& _value) const noexcept
+    {
+        if constexpr (std::is_integral_v<mutable_value_type>) {
+            if (coefficient_ == 1.0 && offset_ == mutable_value_type(0))
+                return _value;
+            const double transformed_value = static_cast<double>(_value) * coefficient_
+                                           + static_cast<double>(offset_);
+            const double lo = static_cast<double>(std::numeric_limits<mutable_value_type>::lowest());
+            const double hi = static_cast<double>(std::numeric_limits<mutable_value_type>::max());
+            if (transformed_value <= lo)
+                return std::numeric_limits<mutable_value_type>::lowest();
+            if (transformed_value >= hi)
+                return std::numeric_limits<mutable_value_type>::max();
+            return static_cast<mutable_value_type>(transformed_value);
+        } else {
+            return static_cast<mutable_value_type>(_value * coefficient_ + offset_);
+        }
+    }
+
     nonstd::span<_Ty> data_;
     std::size_t x_size_;
     std::size_t y_size_;

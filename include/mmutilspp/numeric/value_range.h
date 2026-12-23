@@ -2,20 +2,20 @@
 #ifndef MMUPP_NUMERIC_VALUE_RANGE_H_INCLUDED
 #define MMUPP_NUMERIC_VALUE_RANGE_H_INCLUDED
 
+// <algorithm> declares functions named min and max. A user macro of the same
+// name (for example from <windows.h>) would be expanded into those standard
+// declarations, so push the macros aside before the includes and restore them
+// after the last use. push_macro / pop_macro keep the original replacement
+// list intact, which a plain name alias could not do.
+#pragma push_macro("min")
+#pragma push_macro("max")
+#undef min
+#undef max
+
 #include <algorithm>
 #include <limits>
 #include <type_traits>
 #include <utility>
-
-#ifdef min
-#define MIN_ORIGINAL min
-#undef min
-#endif
-
-#ifdef max
-#define MAX_ORIGINAL max
-#undef max
-#endif
 
 namespace mmupp {
 namespace numeric {
@@ -275,7 +275,11 @@ private:
     // Division that saturates instead of trapping on INT_MIN / -1.
     // Returns false when the quotient had to be clamped; floats never clamp.
     static bool divided(T numerator, T denominator, T& out) noexcept {
-        if constexpr (std::is_signed_v<T>) {
+        // The clamp only makes sense for signed integers: INT_MIN / -1 has no
+        // representable quotient there. Floating point types are signed too,
+        // but numeric_limits<float>::min() is an ordinary small positive value,
+        // not the most negative one, so the guard must not run for them.
+        if constexpr (std::is_signed_v<T> && std::is_integral_v<T>) {
             if (denominator == T(-1) && numerator == std::numeric_limits<T>::min()) {
                 out = std::numeric_limits<T>::max();
                 return false;
@@ -420,7 +424,12 @@ private:
     template<typename U = T>
     static constexpr auto range_diff(T _max, T _min) noexcept {
         if constexpr (std::is_integral_v<U>) {
-            return std::make_unsigned_t<U>(_max) - std::make_unsigned_t<U>(_min);
+            // Operands narrower than int are promoted to int by the subtraction,
+            // so a difference that crosses zero could come out negative.
+            // Casting the difference back to the unsigned counterpart restores
+            // the modulo-2^N width the comparison operators need.
+            using V = std::make_unsigned_t<U>;
+            return static_cast<V>(static_cast<V>(_max) - static_cast<V>(_min));
         } else {
             return _max - _min;
         }
@@ -478,14 +487,7 @@ bool try_divide(const value_range<T>& a, const value_range<T>& b,
 }
 }
 
-#ifdef MAX_ORIGINAL
-#define max MAX_ORIGINAL
-#undef MAX_ORIGINAL
-#endif
-
-#ifdef MIN_ORIGINAL
-#define min MIN_ORIGINAL
-#undef MIN_ORIGINAL
-#endif
+#pragma pop_macro("max")
+#pragma pop_macro("min")
 
 #endif // !MMUPP_NUMERIC_VALUE_RANGE_H_INCLUDED

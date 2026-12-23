@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <stdexcept>
+#include <cstdint>
 
 using mmupp::util::span2d;
 using mmupp::util::axis_info;
@@ -235,4 +236,35 @@ TEST_CASE("span2d set_y_axis updates axis info", "[span2d]") {
     s.set_y_axis(yi);
     CHECK(std::string(s.y_axis().name.data(), s.y_axis().name.size()) == "amplitude");
     CHECK(std::string(s.y_axis().unit.data(), s.y_axis().unit.size()) == "dB");
+}
+
+// ---------------------------------------------------------------------------
+// at() — 64-bit integer precision
+// ---------------------------------------------------------------------------
+
+TEST_CASE("span2d at() returns int64_t values around 2^53 exactly in y_major", "[span2d]") {
+    // 2^53 + 1 is not representable in double. With the default unit transform
+    // (coefficient 1.0, offset 0) at() must return the stored element unchanged.
+    std::vector<int64_t> data = { 9007199254740993LL, 9007199254740995LL,
+                                  9007199254740997LL, 9007199254740999LL };
+    nonstd::span<int64_t> sp{ data.data(), data.size() };
+    span2d<int64_t> s(sp, 2, 2);
+    CHECK(s.layout() == span2d<int64_t>::storage_layout::y_major);
+    CHECK(s.at(0, 0) == 9007199254740993LL);
+    CHECK(s.at(1, 0) == 9007199254740995LL);
+    CHECK(s.at(0, 1) == 9007199254740997LL);
+    CHECK(s.at(1, 1) == 9007199254740999LL);
+}
+
+TEST_CASE("span2d at() returns int64_t values around 2^53 exactly in x_major", "[span2d]") {
+    std::vector<int64_t> data = { 9007199254740993LL, 9007199254740995LL,
+                                  9007199254740997LL, 9007199254740999LL };
+    nonstd::span<int64_t> sp{ data.data(), data.size() };
+    span2d<int64_t> s(sp, 2, 2);
+    s.set_layout(span2d<int64_t>::storage_layout::x_major);
+    // x_major: index = x * y_size + y
+    CHECK(s.at(0, 0) == 9007199254740993LL);
+    CHECK(s.at(0, 1) == 9007199254740995LL);
+    CHECK(s.at(1, 0) == 9007199254740997LL);
+    CHECK(s.at(1, 1) == 9007199254740999LL);
 }

@@ -93,6 +93,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/CTestCustom.cmake"
 
 set(SOURCES
     test_value_range.cpp
+    test_value_range_macro.cpp
     test_emmc.cpp
     test_emmc_sysfs.cpp
     test_log_level.cpp
