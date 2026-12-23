@@ -120,7 +120,7 @@ MG_CAPI_INLINE int mmu_emmc_read_sysfs_attr(const char* _dev, const char* _attr,
 //!              st_size 与当前结构体大小不一致时，本函数会先调用
 //!              mmu_emmc_info_init() 初始化；若调用方已初始化过则沿用原有字段，
 //!              复用一个结构体时旧内容会被正常释放而不是泄漏。
-//! @return 0 表示成功；-1 表示失败；-2 表示参数非法。
+//! @return 0 表示成功；-1 表示失败；-2 表示参数非法（NULL、空名称或名称过长）。
 MG_CAPI_INLINE int mmu_get_emmc_info(const char* _device_name, size_t _slen, struct mmu_emmc_info* _info)
 {
     if (_device_name == NULL || _info == NULL) {
@@ -129,6 +129,13 @@ MG_CAPI_INLINE int mmu_get_emmc_info(const char* _device_name, size_t _slen, str
 
 #if MEGO_OS__LINUX__AVAILABLE
     char name[128];
+    struct mmu_emmc_info temp;
+
+    // The name is copied with its explicit length and must fit together with
+    // the trailing NUL; reject empty or over-long device names.
+    if (_slen == 0 || _slen >= sizeof(name)) {
+        return -2;
+    }
 
     // A caller may hand over a fresh, never-initialised struct: its st_size then
     // does not match this build's layout, so initialise it here. When the caller
@@ -138,22 +145,36 @@ MG_CAPI_INLINE int mmu_get_emmc_info(const char* _device_name, size_t _slen, str
         mmu_emmc_info_init(_info);
     }
 
-    strncpy(name, _device_name, MGU_MATH__MIN(_slen, sizeof(name) - 1));
-    name[sizeof(name) - 1] = '\0';
+    // The source need not be NUL-terminated; copy exactly _slen bytes and
+    // terminate at the copied length, not at the end of the fixed buffer.
+    memcpy(name, _device_name, _slen);
+    name[_slen] = '\0';
 
-    if (mmu_emmc_read_sysfs_attr(name, "cid", &_info->cid) != 0) {
+    // Read the whole result into a temporary, initialised struct so that a
+    // missing optional attribute stays empty instead of keeping stale values
+    // from a previously read device. Only replace _info on success.
+    mmu_emmc_info_init(&temp);
+
+    if (mmu_emmc_read_sysfs_attr(name, "cid", &temp.cid) != 0) {
+        mmu_emmc_info_uninit(&temp);
         return -1;
     }
 
     // The remaining attributes are optional: a missing one leaves the field an
     // empty string instead of whatever the caller's memory happened to contain.
-    (void)mmu_emmc_read_sysfs_attr(name, "csd",    &_info->csd);
-    (void)mmu_emmc_read_sysfs_attr(name, "oemid",  &_info->oemid);
-    (void)mmu_emmc_read_sysfs_attr(name, "name",   &_info->name);
-    (void)mmu_emmc_read_sysfs_attr(name, "serial", &_info->serial);
-    (void)mmu_emmc_read_sysfs_attr(name, "manfid", &_info->manfid);
-    (void)mmu_emmc_read_sysfs_attr(name, "date",   &_info->date);
-    (void)mmu_emmc_read_sysfs_attr(name, "type",   &_info->type);
+    (void)mmu_emmc_read_sysfs_attr(name, "csd",    &temp.csd);
+    (void)mmu_emmc_read_sysfs_attr(name, "oemid",  &temp.oemid);
+    (void)mmu_emmc_read_sysfs_attr(name, "name",   &temp.name);
+    (void)mmu_emmc_read_sysfs_attr(name, "serial", &temp.serial);
+    (void)mmu_emmc_read_sysfs_attr(name, "manfid", &temp.manfid);
+    (void)mmu_emmc_read_sysfs_attr(name, "date",   &temp.date);
+    (void)mmu_emmc_read_sysfs_attr(name, "type",   &temp.type);
+
+    // Release the previous contents, then move the temporary's strings into
+    // the caller's struct (ownership of the bytes moves with the copy; temp is
+    // not uninitialised afterwards).
+    mmu_emmc_info_uninit(_info);
+    *_info = temp;
 
     return 0;
 #else

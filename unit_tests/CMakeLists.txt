@@ -94,6 +94,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/CTestCustom.cmake"
 set(SOURCES
     test_value_range.cpp
     test_emmc.cpp
+    test_emmc_sysfs.cpp
     test_log_level.cpp
     test_future_watcher.cpp
     test_dispatcher.cpp
@@ -135,6 +136,13 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/span-lite/include
     ${rapidjson_SOURCE_DIR}/include
 )
+
+if(WIN32)
+    # <dirent.h> shim for test_emmc_sysfs.cpp, which compiles the Linux-only
+    # emmc.h sysfs branch on Windows against a fake sysfs provider.
+    target_include_directories(${PROJECT_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_support/win_dirent)
+endif()
 
 if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE /utf-8)
