@@ -97,6 +97,7 @@ set(SOURCES
     test_log_level.cpp
     test_future_watcher.cpp
     test_dispatcher.cpp
+    test_dispatcher_enqueue_failure.cpp
     test_crc16.cpp
     test_locale_tag.cpp
     test_exprtk_extract.cpp

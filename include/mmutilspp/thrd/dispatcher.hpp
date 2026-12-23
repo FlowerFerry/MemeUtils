@@ -40,24 +40,49 @@ public:
         destroy_threads();
     }
 
-    inline void submit(const _Ty& item)
+    // Enqueue a task and report whether the queue accepted it.  Returns false
+    // when queue_.enqueue() fails (e.g. allocation failure inside
+    // ConcurrentQueue); a failed attempt is not counted as pending, so
+    // wait_for_tasks() and the destructor are not blocked by it.
+    inline bool try_submit(const _Ty& item)
     {
+        bool queued = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            queue_.enqueue(item);
-            ++pending_tasks_;
+            queued = queue_.enqueue(item);
+            if (queued)
+                ++pending_tasks_;
         }
-        task_avail_cv_.notify_one();
+        if (queued)
+            task_avail_cv_.notify_one();
+        return queued;
+    }
+
+    inline bool try_submit(_Ty&& item)
+    {
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queued = queue_.enqueue(std::forward<_Ty>(item));
+            if (queued)
+                ++pending_tasks_;
+        }
+        if (queued)
+            task_avail_cv_.notify_one();
+        return queued;
+    }
+
+    // Legacy interface kept for convenience: if the queue rejects the task, it
+    // is dropped silently (no exception, no pending task recorded).  Callers
+    // that need to detect the failure must use try_submit().
+    inline void submit(const _Ty& item)
+    {
+        (void)try_submit(item);
     }
 
     inline void submit(_Ty&& item)
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            queue_.enqueue(std::forward<_Ty>(item));
-            ++pending_tasks_;
-        }
-        task_avail_cv_.notify_one();
+        (void)try_submit(std::forward<_Ty>(item));
     }
 
     inline void reset(concurrency_t _thread_count = 0)
