@@ -306,14 +306,27 @@ private:
         mgpp::err result = _result;
         if (!result && start_error_)
             result = start_error_;
+        if (!result && status_report_error_)
+            result = status_report_error_;
         if (result && !service_result_)
             service_result_ = result;
         if (terminal_reported_)
             return;
         terminal_reported_ = true;
-        __win_svc_report_status(
+        auto status_err = __win_svc_report_status(
             service_status_handle_, SERVICE_STOPPED,
             service_result_ ? ERROR_INVALID_FUNCTION : NO_ERROR, 0, service_status_);
+        __record_status_report_error_locked(status_err);
+        if (status_err && !service_result_)
+            service_result_ = status_err;
+    }
+
+    //! Caller must hold mutex_.  Keeps the first SetServiceStatus failure so
+    //! run() can surface it instead of silently dropping the error.
+    inline void __record_status_report_error_locked(const mgpp::err& _err)
+    {
+        if (_err && !status_report_error_)
+            status_report_error_ = _err;
     }
 
     void __log(mmupp::log::level _lvl, const memepp::string_view& _msg) const
@@ -325,7 +338,7 @@ private:
         (*log_fn)(_lvl, _msg);
     }
 
-	static VOID  __win_svc_report_status(
+	static mgpp::err __win_svc_report_status(
         SERVICE_STATUS_HANDLE _handle, 
         DWORD _dwCurrentState, DWORD _dwWin32ExitCode, DWORD _dwWaitHint,
         SERVICE_STATUS& _status);
@@ -367,6 +380,9 @@ private:
     start_state_e start_state_ = start_state_e::pending;
     mgpp::err start_error_;
     mgpp::err service_result_;
+    //! First SetServiceStatus failure; guarded by mutex_.  Surfaces status
+    //! reporting failures through run().
+    mgpp::err status_report_error_;
     //! True while a control-handler stop flow has not finished publishing its
     //! stop completion signal and thread yet.  Guarded by mutex_.
     bool stop_flow_active_ = false;
@@ -455,17 +471,29 @@ inline mgpp::err service_controller::install(const install_options& _opts)
 	servFailActions.cActions = 3; // Number of failure action to manage
 	servFailActions.lpsaActions = failActions;
 
-	ChangeServiceConfig2W(schService, SERVICE_CONFIG_FAILURE_ACTIONS, &servFailActions);
+	if (!ChangeServiceConfig2W(schService, SERVICE_CONFIG_FAILURE_ACTIONS, &servFailActions)) {
+        // The service itself was created successfully.  Leave it in place
+        // rather than deleting it implicitly or retrying CreateServiceW, and
+        // return the failed configuration stage with the Win32 error.
+        return { mgec__from_sys_err(GetLastError()),
+                 "Service created, but ChangeServiceConfig2W(FAILURE_ACTIONS) failed" };
+    }
 
     auto descStr = mm_into<memepp::native_string>(_opts.desc);
 
 	SERVICE_DESCRIPTIONW srvDesc;
 	srvDesc.lpDescription = const_cast<wchar_t*>(descStr.data());
-	ChangeServiceConfig2W(schService, SERVICE_CONFIG_DESCRIPTION, &srvDesc);
+	if (!ChangeServiceConfig2W(schService, SERVICE_CONFIG_DESCRIPTION, &srvDesc)) {
+        return { mgec__from_sys_err(GetLastError()),
+                 "Service created, but ChangeServiceConfig2W(DESCRIPTION) failed" };
+    }
 
 	SERVICE_DELAYED_AUTO_START_INFO srvDelayAutoStartInfo;
 	srvDelayAutoStartInfo.fDelayedAutostart = TRUE;
-	ChangeServiceConfig2W(schService, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &srvDelayAutoStartInfo);
+	if (!ChangeServiceConfig2W(schService, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &srvDelayAutoStartInfo)) {
+        return { mgec__from_sys_err(GetLastError()),
+                 "Service created, but ChangeServiceConfig2W(DELAYED_AUTO_START_INFO) failed" };
+    }
 
     return {};
 #else
@@ -730,6 +758,7 @@ inline mgpp::err service::run()
         return { MGEC__INVAL, "Service name is not set" };
     auto service_name = service_name_;
     service_result_ = {};
+    status_report_error_ = {};
     start_error_ = {};
     stop_flow_active_ = false;
     stop_requested_ = false;
@@ -794,7 +823,7 @@ inline mgpp::err service::report_event(
         break;
     }
 
-    ReportEventW(
+    if (!ReportEventW(
         hEventSource, 			
         evType,              // event type
 		0,                   // event category
@@ -803,7 +832,10 @@ inline mgpp::err service::report_event(
 		2,                   // size of lpszStrings array
 		0,                   // no binary data
 		lpszStrings,         // array of strings
-		NULL);               // no binary data
+		NULL))               // no binary data
+    {
+        return { mgec__from_sys_err(GetLastError()), "ReportEvent failed" };
+    }
     return {};
 }
 #endif 
@@ -830,6 +862,7 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
     start_state_ = start_state_e::pending;
     start_error_ = {};
     service_result_ = {};
+    status_report_error_ = {};
     stop_flow_active_ = false;
     stop_requested_ = false;
     terminal_reported_ = false;
@@ -846,8 +879,8 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 
     locker.lock();
     if (start_state_ == start_state_e::pending) {
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_);
+        __record_status_report_error_locked(__win_svc_report_status(
+            service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_));
     }
     locker.unlock();
 
@@ -899,8 +932,8 @@ inline void service::__on_win_svc_main(DWORD _dwArgc, LPWSTR *_lpszArgv)
 
     locker.lock();
     if (start_state_ == start_state_e::pending) {
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_);
+        __record_status_report_error_locked(__win_svc_report_status(
+            service_status_handle_, SERVICE_START_PENDING, NO_ERROR, start_pending_timeout, service_status_));
     }
     locker.unlock();
 
@@ -1069,8 +1102,8 @@ inline DWORD service::__on_win_svc_ctrl_handler(
             // Repeated STOP/SHUTDOWN requests share the existing stop task.
             // Only refresh STOP_PENDING while the final state is not out yet.
             if (!terminal_reported_) {
-                __win_svc_report_status(
-                    service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
+                __record_status_report_error_locked(__win_svc_report_status(
+                    service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_));
             }
             return NO_ERROR;
         }
@@ -1083,8 +1116,8 @@ inline DWORD service::__on_win_svc_ctrl_handler(
         auto stop_promise = std::make_shared<std::promise<mgpp::err>>();
         stop_future_ = stop_promise->get_future();
         stop_flow_active_ = true;
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
+        __record_status_report_error_locked(__win_svc_report_status(
+            service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_));
         locker.unlock();
 
         // Signal the service to stop.
@@ -1115,8 +1148,8 @@ inline DWORD service::__on_win_svc_ctrl_handler(
         }
 
         locker.lock();
-        __win_svc_report_status(
-            service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_);
+        __record_status_report_error_locked(__win_svc_report_status(
+            service_status_handle_, SERVICE_STOP_PENDING, NO_ERROR, stop_pending_timeout, service_status_));
         locker.unlock();
         std::thread stop_thread{ [this, service_name, stop_promise]() {
             mgpp::err stop_result;
@@ -1233,8 +1266,8 @@ inline service::pending_wait_result_e service::__wait_pending(
                 // do not publish any further START_PENDING reports.
                 return pending_wait_result_e::aborted;
             }
-            __win_svc_report_status(
-                service_status_handle_, _pending_state, NO_ERROR, _timeout_ms, service_status_);
+            __record_status_report_error_locked(__win_svc_report_status(
+                service_status_handle_, _pending_state, NO_ERROR, _timeout_ms, service_status_));
         }
 
         // Progress published by the callback restarts the deadline: a long
@@ -1324,8 +1357,8 @@ inline mgpp::err service::__on_start_pending()
             notify_stop = true;
         } else {
             start_state_ = start_state_e::running;
-            __win_svc_report_status(
-                service_status_handle_, SERVICE_RUNNING, NO_ERROR, 0, service_status_);
+            __record_status_report_error_locked(__win_svc_report_status(
+                service_status_handle_, SERVICE_RUNNING, NO_ERROR, 0, service_status_));
         }
     }
     locker.unlock();
@@ -1395,7 +1428,7 @@ inline mgpp::err service::__on_stop_pending()
     
 
 #if MG_OS__WIN_AVAIL
-inline VOID service::__win_svc_report_status(
+inline mgpp::err service::__win_svc_report_status(
     SERVICE_STATUS_HANDLE _handle, 
     DWORD _dwCurrentState, DWORD _dwWin32ExitCode, DWORD _dwWaitHint,
     SERVICE_STATUS& _status)
@@ -1417,7 +1450,22 @@ inline VOID service::__win_svc_report_status(
 		_status.dwCheckPoint += 1;
 
 	// Report the status of the service to the SCM.
-	SetServiceStatus(_handle, &_status);
+	if (!SetServiceStatus(_handle, &_status)) {
+        auto ec = mgec__from_sys_err(GetLastError());
+        switch (_dwCurrentState) {
+        case SERVICE_START_PENDING:
+            return { ec, "SetServiceStatus(SERVICE_START_PENDING) failed" };
+        case SERVICE_STOP_PENDING:
+            return { ec, "SetServiceStatus(SERVICE_STOP_PENDING) failed" };
+        case SERVICE_RUNNING:
+            return { ec, "SetServiceStatus(SERVICE_RUNNING) failed" };
+        case SERVICE_STOPPED:
+            return { ec, "SetServiceStatus(SERVICE_STOPPED) failed" };
+        default:
+            return { ec, "SetServiceStatus failed" };
+        }
+    }
+    return {};
 }
 #endif 
         
