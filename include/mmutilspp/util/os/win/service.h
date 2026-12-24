@@ -777,7 +777,7 @@ inline mgpp::err service::report_event(
     }
     MEGOPP_UTIL__ON_SCOPE_CLEANUP([&] { DeregisterEventSource(hEventSource); });
     
-	LPCTSTR lpszStrings[2] = { 0 };
+	LPCWSTR lpszStrings[2] = { 0 };
     lpszStrings[0] = _service_name.c_str();
     lpszStrings[1] = _message;
 

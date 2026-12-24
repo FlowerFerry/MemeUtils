@@ -5,6 +5,7 @@
 #include <mego/predef/os/windows.h>
 
 #if MG_OS__WIN_AVAIL
+#  include <mego/util/os/windows/windows_simplify.h>
 #  include <oleauto.h>
 #endif
 

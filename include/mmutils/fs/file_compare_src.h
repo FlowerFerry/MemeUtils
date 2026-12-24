@@ -3,11 +3,14 @@
 #define MMUTILS_AUTOUPDATE_FILE_COMPARE_SRC_H_INCLUDED
 
 #include "file_compare_def.h"
+#include <stdbool.h>
 #include <string.h>
 
 #include <mego/util/std/file.h>
 
 #if MEGO_OS__WINDOWS__AVAILABLE
+# include <mego/util/os/windows/windows_simplify.h>
+# include <io.h>
 #else
 # include <sys/mman.h>
 # include <unistd.h>
