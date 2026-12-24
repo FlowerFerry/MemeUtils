@@ -116,96 +116,100 @@ inline std::vector<formula_id_result> do_extract(
     const func_id_config* configs,
     std::size_t           config_count)
 {
+    // One entry per open parenthesis while scanning.  Configured calls carry
+    // their config and per-argument match state; unknown parentheses use a
+    // null config so their commas never disturb an enclosing call.
+    struct call_frame
+    {
+        const func_id_config* config;
+        std::size_t           current_arg;
+        bool                  first_of_arg;
+        bool                  captured;
+    };
+
     std::vector<formula_id_result> results;
+    std::vector<call_frame>        stack;
     scanner sc{formula};
+
+    // A configured function name waiting to see whether '(' follows.
+    const func_id_config* pending = nullptr;
 
     for (;;)
     {
         tok t = sc.next();
         if (t.type == tok_type::eof) break;
-        if (t.type != tok_type::symbol) continue;
 
-        // Look for a config whose func_name matches this symbol.
-        const func_id_config* matched = nullptr;
-        for (std::size_t i = 0; i < config_count; ++i)
+        if (pending != nullptr)
         {
-            if (configs[i].func_name == t.value)
+            if (t.type == tok_type::lparen)
             {
-                matched = &configs[i];
-                break;
+                stack.push_back({pending, 0, true, false});
+                pending = nullptr;
+                continue;
             }
+            pending = nullptr;
+            // Not a call — process the token normally below.
         }
-        if (!matched) continue;
 
-        // The symbol must be followed immediately by '('
-        tok lp = sc.next();
-        if (lp.type != tok_type::lparen) continue;
-
-        // Walk the argument list.
-        //   current_arg  — 0-based index of the argument we are currently in
-        //   nest_depth   — parenthesis nesting depth *inside* this call
-        //                  (0 = top level of the call's argument list)
-        //   first_of_arg — true until the first significant token of an argument
-        //                  has been consumed; used to capture only the leading
-        //                  string literal of the target argument
-        std::size_t current_arg  = 0;
-        int         nest_depth   = 0;
-        bool        first_of_arg = true;
-        bool        captured     = false;
-        bool        done         = false;
-
-        while (!done)
+        switch (t.type)
         {
-            tok a = sc.next();
-            switch (a.type)
+        case tok_type::symbol:
+        {
+            if (!stack.empty())
+                stack.back().first_of_arg = false;
+
+            const func_id_config* matched = nullptr;
+            for (std::size_t i = 0; i < config_count; ++i)
             {
-            case tok_type::eof:
-                done = true;
-                break;
-
-            case tok_type::lparen:
-                ++nest_depth;
-                first_of_arg = false;
-                break;
-
-            case tok_type::rparen:
-                if (nest_depth == 0)
-                    done = true;
-                else
+                if (configs[i].func_name == t.value)
                 {
-                    --nest_depth;
-                    first_of_arg = false;
+                    matched = &configs[i];
+                    break;
                 }
-                break;
-
-            case tok_type::comma:
-                if (nest_depth == 0)
-                {
-                    ++current_arg;
-                    first_of_arg = true;
-                }
-                else
-                {
-                    first_of_arg = false;
-                }
-                break;
-
-            case tok_type::string_lit:
-                if (!captured
-                    && first_of_arg
-                    && nest_depth == 0
-                    && current_arg == matched->param_index)
-                {
-                    results.push_back({matched->func_name, a.value});
-                    captured = true;
-                }
-                first_of_arg = false;
-                break;
-
-            default:
-                first_of_arg = false;
-                break;
             }
+            pending = matched;
+            break;
+        }
+
+        case tok_type::lparen:
+            if (!stack.empty())
+                stack.back().first_of_arg = false;
+            stack.push_back({nullptr, 0, false, false});
+            break;
+
+        case tok_type::rparen:
+            if (!stack.empty())
+                stack.pop_back();
+            break;
+
+        case tok_type::comma:
+            if (!stack.empty() && stack.back().config != nullptr)
+            {
+                ++stack.back().current_arg;
+                stack.back().first_of_arg = true;
+            }
+            break;
+
+        case tok_type::string_lit:
+            if (!stack.empty())
+            {
+                call_frame& f = stack.back();
+                if (f.config != nullptr
+                    && !f.captured
+                    && f.first_of_arg
+                    && f.current_arg == f.config->param_index)
+                {
+                    results.push_back({f.config->func_name, t.value});
+                    f.captured = true;
+                }
+                f.first_of_arg = false;
+            }
+            break;
+
+        default:
+            if (!stack.empty())
+                stack.back().first_of_arg = false;
+            break;
         }
     }
 

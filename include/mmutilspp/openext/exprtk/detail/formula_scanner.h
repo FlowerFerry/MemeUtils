@@ -111,6 +111,14 @@ public:
         }
     }
 
+    // Skips a backslash escape sequence whose backslash is at the current
+    // position.  Clamps to end of input when the escape is cut short by EOF,
+    // so callers never observe a position past input_.size().
+    void skip_escape() noexcept
+    {
+        p_ = (p_ + 2 <= input_.size()) ? (p_ + 2) : input_.size();
+    }
+
     // Consumes a single-quoted string literal (including surrounding quotes).
     // Must be called when peek() == '\''.
     void skip_string() noexcept
@@ -119,7 +127,7 @@ public:
         while (p_ < input_.size())
         {
             char c = input_[p_];
-            if (c == '\\') { p_ += 2; continue; }
+            if (c == '\\') { skip_escape(); continue; }
             if (c == '\'') { ++p_; return; }
             ++p_;
         }
@@ -136,7 +144,7 @@ public:
         while (p_ < input_.size())
         {
             char c = input_[p_];
-            if (c == '\\') { p_ += 2; continue; }
+            if (c == '\\') { skip_escape(); continue; }
             if (c == '\'') break;
             ++p_;
         }

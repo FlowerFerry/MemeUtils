@@ -542,3 +542,71 @@ TEST_CASE("while keyword inside string literal in condition is not a loop", "[lo
     // only one guard injected (the outer while)
     CHECK(!contains(r.formula, "mmutils_loop_guard_1__"));
 }
+
+// ── for COND consisting only of comments / whitespace ─────────────────────────
+
+TEST_CASE("for with whitespace-only condition: full rewrite uses the empty-condition guard", "[loop_guard]")
+{
+    auto r = guard_formula_loops("for (var i := 0;   ; i := i + 1) { }", 100);
+    CHECK(r.loop_count == 1);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; "
+        "for (var i := 0; "
+        "(mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 100   ; "
+        "i := i + 1) { }");
+}
+
+TEST_CASE("for with block-comment-only condition: full rewrite uses the empty-condition guard", "[loop_guard]")
+{
+    auto r = guard_formula_loops("for (var i := 0; /* only comment */; i := i + 1) { }", 100);
+    CHECK(r.loop_count == 1);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; "
+        "for (var i := 0; "
+        "(mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 100 "
+        "/* only comment */; i := i + 1) { }");
+}
+
+TEST_CASE("for with line-comment-only condition: full rewrite uses the empty-condition guard", "[loop_guard]")
+{
+    auto r = guard_formula_loops("for (var i := 0; // only comment\n; i := i + 1) { }", 100);
+    CHECK(r.loop_count == 1);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; "
+        "for (var i := 0; "
+        "(mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 100 "
+        "// only comment\n; i := i + 1) { }");
+}
+
+TEST_CASE("for with #-comment-only condition: full rewrite uses the empty-condition guard", "[loop_guard]")
+{
+    auto r = guard_formula_loops("for (var i := 0; # hash comment\n; i := i + 1) { }", 100);
+    CHECK(r.loop_count == 1);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; "
+        "for (var i := 0; "
+        "(mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 100 "
+        "# hash comment\n; i := i + 1) { }");
+}
+
+TEST_CASE("for with block-comment and real condition: full rewrite wraps the condition", "[loop_guard]")
+{
+    auto r = guard_formula_loops("for (var i := 0; /* c */ i < 10 /* d */; i := i + 1) { }", 100);
+    CHECK(r.loop_count == 1);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; "
+        "for (var i := 0; /* c */ "
+        "((mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 100) and (i < 10 /* d */); "
+        "i := i + 1) { }");
+}
+
+TEST_CASE("for with line-comment and real condition: full rewrite wraps the condition", "[loop_guard]")
+{
+    auto r = guard_formula_loops("for (var i := 0; // c\n i < 10; i := i + 1) { }", 100);
+    CHECK(r.loop_count == 1);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; "
+        "for (var i := 0; // c\n "
+        "((mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 100) and (i < 10); "
+        "i := i + 1) { }");
+}

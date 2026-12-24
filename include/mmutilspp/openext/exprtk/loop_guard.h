@@ -174,18 +174,13 @@ inline loop_guard_result do_guard(std::string_view formula,
             std::size_t semi2 = sc.find_semicolon_at_depth0();
             if (semi2 == std::string_view::npos) continue;
 
-            // Check whether the COND section is empty (only whitespace/comments)
-            std::string_view between = formula.substr(cond_start_raw,
-                                                      semi2 - cond_start_raw);
-            bool cond_empty = true;
-            for (char ch : between)
-            {
-                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
-                {
-                    cond_empty = false;
-                    break;
-                }
-            }
+            // Check whether the COND section is empty (only whitespace/comments).
+            // Use skip_noise() so comment handling matches the position logic
+            // below and comments are not mistaken for a real condition.
+            pos_scanner cond_sc{formula};
+            cond_sc.seek(cond_start_raw);
+            cond_sc.skip_noise();
+            bool cond_empty = cond_sc.pos() >= semi2;
 
             if (cond_empty)
             {
@@ -195,11 +190,7 @@ inline loop_guard_result do_guard(std::string_view formula,
             }
             else
             {
-                // Advance to first non-noise char of COND
-                pos_scanner tmp{formula};
-                tmp.seek(cond_start_raw);
-                tmp.skip_noise();
-                std::size_t cond_start = tmp.pos();
+                std::size_t cond_start = cond_sc.pos();
 
                 // for (I; COND; S) → for (I; ((guard := guard + 1) <= MAX) and (COND); S)
                 splices.push_back({cond_start,

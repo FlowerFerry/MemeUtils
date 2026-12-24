@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mmutilspp/openext/exprtk/noncoded.h>
+#include <mmutilspp/openext/exprtk/detail/formula_scanner.h>
 #include <string>
 #include <string_view>
 
@@ -363,4 +364,73 @@ TEST_CASE("string literal with only a backslash escape is handled", "[exprtk_non
     CHECK(r[0].begin == 0);
     CHECK(r[0].end   == f.size());
     CHECK(raw(f, r[0]) == "'\\n'");
+}
+
+// ── Unterminated string / escape boundary ─────────────────────────────────────
+
+TEST_CASE("unterminated string ending with a single backslash stays within input bounds", "[exprtk_noncoded]")
+{
+    // Bytes: ' a b c \   (5 bytes, no closing quote; escape hits EOF)
+    const std::string f = "'abc\\";
+    auto r = find_noncoded_spans(f);
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].kind  == noncoded_kind::string_literal);
+    CHECK(r[0].begin == 0);
+    CHECK(r[0].end   == f.size());
+    CHECK(r[0].end   <= f.size());
+    CHECK(raw(f, r[0]) == f);
+}
+
+TEST_CASE("unterminated string ending with a lone backslash stays within input bounds", "[exprtk_noncoded]")
+{
+    // Bytes: ' \   (2 bytes)
+    const std::string f = "'\\";
+    auto r = find_noncoded_spans(f);
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].kind  == noncoded_kind::string_literal);
+    CHECK(r[0].begin == 0);
+    CHECK(r[0].end   == f.size());
+    CHECK(r[0].end   <= f.size());
+}
+
+TEST_CASE("unterminated string ending with a doubled backslash stays within input bounds", "[exprtk_noncoded]")
+{
+    // Bytes: ' a b c \ \   (6 bytes; second backslash is escaped, no closing quote)
+    const std::string f = "'abc\\\\";
+    auto r = find_noncoded_spans(f);
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].kind  == noncoded_kind::string_literal);
+    CHECK(r[0].begin == 0);
+    CHECK(r[0].end   == f.size());
+    CHECK(r[0].end   <= f.size());
+    CHECK(raw(f, r[0]) == f);
+}
+
+TEST_CASE("unterminated string with escaped quote and trailing backslash stays within input bounds", "[exprtk_noncoded]")
+{
+    // Bytes: ' a b \ ' \   (6 bytes; the quote is escaped, trailing escape hits EOF)
+    const std::string f = "'ab\\'\\";
+    auto r = find_noncoded_spans(f);
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].kind  == noncoded_kind::string_literal);
+    CHECK(r[0].begin == 0);
+    CHECK(r[0].end   == f.size());
+    CHECK(r[0].end   <= f.size());
+}
+
+TEST_CASE("pos_scanner skip_string clamps a trailing escape to input size", "[exprtk_noncoded]")
+{
+    const std::string f = "'abc\\";
+    mmupp::openext::exprtk::detail::pos_scanner sc{f};
+    sc.skip_string();
+    CHECK(sc.pos() == f.size());
+}
+
+TEST_CASE("pos_scanner read_string clamps a trailing escape to input size", "[exprtk_noncoded]")
+{
+    const std::string f = "'abc\\";
+    mmupp::openext::exprtk::detail::pos_scanner sc{f};
+    const std::string_view v = sc.read_string();
+    CHECK(sc.pos() == f.size());
+    CHECK(v == "abc\\");
 }

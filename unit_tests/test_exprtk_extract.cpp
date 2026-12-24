@@ -446,3 +446,76 @@ TEST_CASE("multiple configs: later config does not re-match an already-consumed 
     REQUIRE(r.size() == 1);
     CHECK(r[0].id == "first");
 }
+
+// ── Nested configured functions ───────────────────────────────────────────────
+
+TEST_CASE("configured call nested inside another configured call: both extracted in source order", "[exprtk_extract]")
+{
+    auto r = extract_formula_ids(
+        "outer(inner('a'),'b')",
+        func_id_config{"outer", 1},
+        func_id_config{"inner", 0});
+
+    REQUIRE(r.size() == 2);
+    CHECK(r[0].func_name == "inner");
+    CHECK(r[0].id == "a");
+    CHECK(r[1].func_name == "outer");
+    CHECK(r[1].id == "b");
+}
+
+TEST_CASE("configured inner call inside a configured outer call is not swallowed", "[exprtk_extract]")
+{
+    // outer targets arg 0, which is the call inner('a') (not a string literal),
+    // so outer yields nothing; inner must still be extracted.
+    auto r = extract_formula_ids(
+        "outer(inner('a'),'b')",
+        func_id_config{"outer", 0},
+        func_id_config{"inner", 0});
+
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].func_name == "inner");
+    CHECK(r[0].id == "a");
+}
+
+TEST_CASE("nested configured call in a later argument keeps source order", "[exprtk_extract]")
+{
+    auto r = extract_formula_ids(
+        "outer('x', inner('a'))",
+        func_id_config{"outer", 0},
+        func_id_config{"inner", 0});
+
+    REQUIRE(r.size() == 2);
+    CHECK(r[0].func_name == "outer");
+    CHECK(r[0].id == "x");
+    CHECK(r[1].func_name == "inner");
+    CHECK(r[1].id == "a");
+}
+
+TEST_CASE("nested configured calls preserve duplicate ids and appearance order", "[exprtk_extract]")
+{
+    auto r = extract_formula_ids(
+        "outer(inner('a'), inner('a'), 'b')",
+        func_id_config{"outer", 2},
+        func_id_config{"inner", 0});
+
+    REQUIRE(r.size() == 3);
+    CHECK(r[0].func_name == "inner");
+    CHECK(r[0].id == "a");
+    CHECK(r[1].func_name == "inner");
+    CHECK(r[1].id == "a");
+    CHECK(r[2].func_name == "outer");
+    CHECK(r[2].id == "b");
+}
+
+TEST_CASE("nested configured call respects first-config-wins priority", "[exprtk_extract]")
+{
+    auto r = extract_formula_ids(
+        "outer(getValue('first', 'second'))",
+        func_id_config{"outer", 0},
+        func_id_config{"getValue", 0},
+        func_id_config{"getValue", 1});
+
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].func_name == "getValue");
+    CHECK(r[0].id == "first");
+}
