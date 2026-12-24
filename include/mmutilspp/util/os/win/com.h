@@ -13,6 +13,12 @@ namespace util {
 namespace os {
 namespace win {
 
+/// COM apartment initializer for the current thread.
+///
+/// Construction calls CoInitializeEx() and destruction balances it with
+/// CoUninitialize() when the call succeeded.  COM apartment state is tracked
+/// per thread, so an instance must be constructed and destroyed on the same
+/// thread.  Copying is disabled so the init/uninit calls stay paired.
 struct com_env
 {
     inline com_env() noexcept
@@ -34,6 +40,9 @@ struct com_env
         );
 #endif
     }
+
+    com_env(const com_env&) = delete;
+    com_env& operator=(const com_env&) = delete;
 
     inline ~com_env() noexcept
     {

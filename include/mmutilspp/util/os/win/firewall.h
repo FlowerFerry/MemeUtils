@@ -21,12 +21,21 @@ namespace util {
 namespace os {
 namespace win {
 
+/// Firewall policy wrapper owning an INetFwPolicy2 reference.
+///
+/// The COM interface is released in the destructor.  Copying is disabled
+/// because the raw interface pointer is not reference counted on copy; share
+/// the wrapper by reference or switch to an AddRef/Release-aware smart pointer
+/// if shared ownership is required.
 struct firewall
 {
     inline firewall() noexcept
     {
         init();
     }
+
+    firewall(const firewall&) = delete;
+    firewall& operator=(const firewall&) = delete;
 
     inline ~firewall() noexcept
     {
