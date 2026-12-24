@@ -5,8 +5,19 @@
 #include <mego/predef/os/linux.h>
 #include <mego/predef/os/windows.h>
 
-#if MG_OS__WINDOWS_AVAIL
-#include <ws2def.h>
+#if MG_OS__WIN_AVAIL
+// winsock2.h provides WSAMSG, the Windows cmsghdr/WSACMSGHDR definitions and
+// the WSA_CMSG_DATA helper.  CMSG_NXTHDR is aliased to WSA_CMSG_NXTHDR only
+// when _WIN32_WINNT >= 0x0600 (Windows Vista or later), which is also when
+// the cmsghdr name is available.
+#  include <winsock2.h>
+#  if !defined(CMSG_NXTHDR)
+#    error "cmsghdr.hpp requires _WIN32_WINNT >= 0x0600 (Windows Vista or later)"
+#  endif
+#endif
+
+#if MG_OS__LINUX_AVAIL
+#  include <sys/socket.h>
 #endif
 
 namespace mmupp {
@@ -32,7 +43,7 @@ namespace net {
         
         void* data() const noexcept { return CMSG_DATA(ptr_); }
 #endif
-#if MG_OS__WINDOWS_AVAIL
+#if MG_OS__WIN_AVAIL
         void self_next(WSAMSG * _msg) noexcept { ptr_ = CMSG_NXTHDR(_msg, ptr_); }
         cmsghdr_ptr next(WSAMSG * _msg) const noexcept { return CMSG_NXTHDR(_msg, ptr_); }
 
