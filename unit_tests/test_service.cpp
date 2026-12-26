@@ -2,15 +2,7 @@
 
 #if defined(_WIN32)
 
-// service.h uses the wide-character Win32 service APIs and LPCTSTR strings, so
-// the simulated SCM test must compile against the Unicode Windows headers.
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-
+// The wrapper uses explicit W APIs and must also compile without UNICODE.
 #include <windows.h>
 #include <DbgHelp.h>
 
@@ -21,6 +13,7 @@
 #include <future>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -48,12 +41,28 @@ VOID WINAPI mmupp_test_Sleep(DWORD);
 #define ReportEventW mmupp_test_ReportEventW
 #define GetTickCount64 mmupp_test_GetTickCount64
 #define Sleep mmupp_test_Sleep
+#define SetUnhandledExceptionFilter(filter) ((void)0)
 
 #include <mmutilspp/util/os/win/service.h>
+#undef SetUnhandledExceptionFilter
 
 namespace {
 
 using mmupp::util::os::win::service;
+
+// Registration, reporting and cleanup are synchronous on the calling thread.
+// Keep unrelated events from background service callbacks out of the capture.
+struct event_log_mock
+{
+    bool fail_registration = false;
+    bool fail_report = false;
+    std::wstring source;
+    std::vector<std::wstring> strings;
+    DWORD id = 0;
+    WORD type = 0;
+    int deregistrations = 0;
+};
+thread_local event_log_mock event_log;
 
 struct scm_mock
 {
@@ -61,6 +70,7 @@ struct scm_mock
     std::condition_variable cv;
     std::vector<DWORD> states;
     std::vector<DWORD> exit_codes;
+    std::vector<DWORD> failed_states;
     LPHANDLER_FUNCTION_EX handler = nullptr;
     LPVOID context = nullptr;
     std::atomic<ULONGLONG> tick{ 0 };
@@ -71,6 +81,7 @@ struct scm_mock
             std::lock_guard<std::mutex> lock(mtx);
             states.clear();
             exit_codes.clear();
+            failed_states.clear();
             handler = nullptr;
             context = nullptr;
         }
@@ -160,6 +171,7 @@ struct service_env
         clear_callbacks();
         svc.set_service_name("mmupp_test_service");
         scm().reset();
+        event_log = {};
     }
 
     ~service_env()
@@ -203,6 +215,10 @@ SERVICE_STATUS_HANDLE WINAPI mmupp_test_RegisterServiceCtrlHandlerExW(
 BOOL WINAPI mmupp_test_SetServiceStatus(SERVICE_STATUS_HANDLE, LPSERVICE_STATUS _status)
 {
     scm().record(_status->dwCurrentState, _status->dwWin32ExitCode);
+    if (has_state(scm().failed_states, _status->dwCurrentState)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -213,19 +229,38 @@ BOOL WINAPI mmupp_test_StartServiceCtrlDispatcherW(const SERVICE_TABLE_ENTRYW* _
     return TRUE;
 }
 
-HANDLE WINAPI mmupp_test_RegisterEventSourceW(LPCWSTR, LPCWSTR)
+HANDLE WINAPI mmupp_test_RegisterEventSourceW(LPCWSTR, LPCWSTR source)
 {
-    return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(1));
+    if (event_log.fail_registration) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    event_log.source = source;
+    return &event_log;
 }
 
-BOOL WINAPI mmupp_test_DeregisterEventSource(HANDLE)
+BOOL WINAPI mmupp_test_DeregisterEventSource(HANDLE handle)
 {
+    if (handle != &event_log)
+        return FALSE;
+    ++event_log.deregistrations;
     return TRUE;
 }
 
 BOOL WINAPI mmupp_test_ReportEventW(
-    HANDLE, WORD, WORD, DWORD, PSID, WORD, DWORD, LPCWSTR*, LPVOID)
+    HANDLE handle, WORD type, WORD, DWORD id, PSID, WORD count, DWORD, LPCWSTR* strings, LPVOID)
 {
+    if (handle != &event_log || event_log.fail_report) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (count != 2 || !strings || !strings[0] || !strings[1]) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    event_log.type = type;
+    event_log.id = id;
+    event_log.strings.assign(strings, strings + count);
     return TRUE;
 }
 
@@ -243,6 +278,69 @@ VOID WINAPI mmupp_test_Sleep(DWORD _ms)
 //-----------------------------------------------------------------------------
 // Tests
 //-----------------------------------------------------------------------------
+
+TEST_CASE("service run returns the first failed status report and resets it on retry", "[service]") {
+    service_env env;
+    env.svc.on_loop([] {
+        if (!scm().wait_for(SERVICE_RUNNING) || scm().invoke_ctrl(SERVICE_CONTROL_STOP) != NO_ERROR)
+            return mgpp::err{ MGEC__ERR, "mock service could not stop" };
+        return mgpp::err{};
+    });
+
+    const struct { std::vector<DWORD> failures; const char* first; } cases[] = {
+        { { SERVICE_START_PENDING, SERVICE_RUNNING, SERVICE_STOPPED }, "SERVICE_START_PENDING" },
+        { { SERVICE_RUNNING }, "SERVICE_RUNNING" },
+        { { SERVICE_STOP_PENDING }, "SERVICE_STOP_PENDING" },
+        { { SERVICE_STOPPED }, "SERVICE_STOPPED" },
+    };
+    for (const auto& entry : cases) {
+        CAPTURE(entry.first);
+        scm().failed_states = entry.failures;
+        const auto result = env.svc.run();
+        REQUIRE(result.code() == MGEC__PERM);
+        CHECK(std::string(result.message().c_str()).find(entry.first) != std::string::npos);
+        CHECK(count_state(scm().state_list(), SERVICE_STOPPED) == 1);
+        scm().reset();
+    }
+    CHECK(env.svc.run().ok());
+}
+
+TEST_CASE("service reports the wide event source, message and severity", "[service]") {
+    service_env env;
+    env.svc.set_service_name(u8"测试服务");
+    using level = service::event_level_e;
+    const struct { level value; WORD type; } cases[] = {
+        { level::info, EVENTLOG_INFORMATION_TYPE },
+        { level::warn, EVENTLOG_WARNING_TYPE },
+        { level::error, EVENTLOG_ERROR_TYPE },
+    };
+    for (const auto& entry : cases) {
+        event_log = {};
+        REQUIRE(env.svc.report_event(entry.value, u8"事件消息").ok());
+        CHECK(event_log.source == L"测试服务");
+        REQUIRE(event_log.strings.size() == 2);
+        CHECK(event_log.strings[0] == L"测试服务");
+        CHECK(event_log.strings[1] == L"事件消息");
+        CHECK(event_log.type == entry.type);
+        CHECK(event_log.id == static_cast<DWORD>(entry.value));
+        CHECK(event_log.deregistrations == 1);
+    }
+}
+
+TEST_CASE("service propagates event log errors and closes only acquired sources", "[service]") {
+    service_env env;
+    using level = service::event_level_e;
+    SECTION("registration failed") {
+        event_log.fail_registration = true;
+        CHECK(env.svc.report_event(level::error, "test").code() == MGEC__PERM);
+        CHECK(event_log.deregistrations == 0);
+    }
+    SECTION("report failed") {
+        event_log.fail_report = true;
+        CHECK(env.svc.report_event(level::error, "test").code() == MGEC__BADF);
+        CHECK(event_log.deregistrations == 1);
+    }
+}
 
 TEST_CASE("service reports RUNNING without start callbacks", "[service]") {
     service_env env;

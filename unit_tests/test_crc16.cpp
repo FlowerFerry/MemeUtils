@@ -10,6 +10,20 @@ TEST_CASE("CRC16 CCITT-FALSE standard test vector '123456789'", "[crc16]") {
     CHECK(crc == 0x29B1);
 }
 
+TEST_CASE("CRC16 CCITT-FALSE agrees with polynomial division for every input byte", "[crc16]") {
+    // With a zero seed each byte selects a different entry of the lookup table.
+    for (unsigned i = 0; i < 256; ++i) {
+        CAPTURE(i);
+        const auto byte = static_cast<uint8_t>(i);
+        auto expected = static_cast<uint16_t>(i << 8);
+        for (int bit = 0; bit < 8; ++bit) {
+            const int polynomial = (expected & 0x8000) ? 0x1021 : 0;
+            expected = static_cast<uint16_t>((expected << 1) ^ polynomial);
+        }
+        CHECK(mmu_calc_crc16_ccitt_false(&byte, 1, 0) == expected);
+    }
+}
+
 TEST_CASE("CRC16 CCITT-FALSE zero-length input returns init value unchanged", "[crc16]") {
     const uint8_t placeholder = 0;
     CHECK(mmu_calc_crc16_ccitt_false(&placeholder, 0, 0xFFFF) == 0xFFFF);

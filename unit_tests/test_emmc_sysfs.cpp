@@ -25,8 +25,7 @@
 //-----------------------------------------------------------------------------
 // Exercise emmc.h's Linux sysfs branch on every host: force the OS switch on
 // (the dependencies above are already included under their real configuration)
-// and replace the fopen() calls made by mmu_emmc_read_sysfs_attr() with an
-// in-memory fake sysfs that records every generated path.
+// and replace directory and file access with a fake sysfs.
 //-----------------------------------------------------------------------------
 #undef MEGO_OS__LINUX__AVAILABLE
 #define MEGO_OS__LINUX__AVAILABLE (1)
@@ -40,32 +39,25 @@
 #define PATH_MAX 260
 #endif
 
-extern "C" FILE* mmupp_emmc_sysfs_fopen(const char* _path, const char* _mode);
-#define fopen mmupp_emmc_sysfs_fopen
-
-#include <mmutils/hardware/emmc.h>
-
-#undef fopen
-
-#if defined(_WIN32)
-// Referenced only by the unused mmu_get_emmc_info_list(); stubs keep Windows
-// debug links happy.
-extern "C" DIR* opendir(const char*) { return nullptr; }
-extern "C" struct dirent* readdir(DIR*) { return nullptr; }
-extern "C" int closedir(DIR*) { return 0; }
-#endif
-
 namespace {
 
 struct sysfs_mock
 {
     std::vector<std::string> opened;
     int null_returns = 0;
+    std::vector<dirent> entries;
+    size_t next = 0;
+    bool fail_open = false;
+    int closes = 0;
+    std::vector<std::string> checked;
 
-    void reset()
+    void reset() { *this = {}; }
+
+    void add(const char* name, unsigned char type = DT_LNK)
     {
-        opened.clear();
-        null_returns = 0;
+        auto& entry = entries.emplace_back();
+        entry.d_type = type;
+        std::snprintf(entry.d_name, sizeof(entry.d_name), "%s", name);
     }
 };
 
@@ -75,22 +67,50 @@ sysfs_mock& mock()
     return instance;
 }
 
+sysfs_mock* sysfs_opendir(const char* path)
+{
+    CHECK(std::strcmp(path, "/sys/class/block") == 0);
+    mock().next = 0;
+    return mock().fail_open ? nullptr : &mock();
+}
+
+dirent* sysfs_readdir(sysfs_mock* dir)
+{
+    REQUIRE(dir == &mock());
+    return dir->next < dir->entries.size() ? &dir->entries[dir->next++] : nullptr;
+}
+
+int sysfs_closedir(sysfs_mock* dir)
+{
+    REQUIRE(dir == &mock());
+    ++dir->closes;
+    return 0;
+}
+
+// emmc.h uses both "struct stat" and "stat(...)". Only the return code matters.
+struct sysfs_stat {};
+int sysfs_stat(const char* path, struct sysfs_stat*)
+{
+    mock().checked.emplace_back(path);
+    return mock().checked.back() == "/sys/class/block/mmcblk0p1/device/cid" ? -1 : 0;
+}
+
 std::string attr_body(const std::string& _dev, const std::string& _attr)
 {
-    if (_dev == "emmcA")
+    if (_dev == "emmcA" || _dev == "mmcblk0")
         return "A_" + _attr + "\n";
-    if (_dev == "emmcB")
+    if (_dev == "emmcB" || _dev == "mmcblk1")
         return "B_" + _attr + "\n";
     if (_dev == "emmcC")
         return "C_" + _attr + "\n";
-    return "X_" + _attr + "\n";    // generic device such as "mmcblk0"
+    return "X_" + _attr + "\n";
 }
 
 bool missing_attr(const std::string& _dev, const std::string& _attr)
 {
     if (_dev == "emmcB" && _attr == "serial")
         return true;               // optional attribute absent on device B
-    if (_dev == "emmcC" && _attr == "cid")
+    if ((_dev == "emmcC" || _dev == "mmcblk2") && _attr == "cid")
         return true;               // required attribute absent on device C
     return false;
 }
@@ -144,6 +164,104 @@ extern "C" FILE* mmupp_emmc_sysfs_fopen(const char* _path, const char* _mode)
     std::fwrite(body.data(), 1, body.size(), fp);
     std::rewind(fp);
     return fp;
+}
+
+// Keep the fake directory handle and stat type local to the code under test.
+#pragma push_macro("stat")
+#undef stat
+#define stat sysfs_stat
+#define DIR sysfs_mock
+#define opendir sysfs_opendir
+#define readdir sysfs_readdir
+#define closedir sysfs_closedir
+#define fopen mmupp_emmc_sysfs_fopen
+#include <mmutils/hardware/emmc.h>
+#undef fopen
+#undef closedir
+#undef readdir
+#undef opendir
+#undef DIR
+#pragma pop_macro("stat")
+
+TEST_CASE("emmc list distinguishes an unavailable block directory from an empty one",
+          "[hardware][emmc][sysfs]")
+{
+    mock().reset();
+    size_t count = 42;
+    SECTION("cannot open")
+    {
+        mock().fail_open = true;
+        CHECK(mmu_get_emmc_info_list(nullptr, &count) == -1);
+        CHECK(mock().closes == 0);
+    }
+    SECTION("empty")
+    {
+        CHECK(mmu_get_emmc_info_list(nullptr, &count) == 0);
+        CHECK(mock().closes == 1);
+    }
+    CHECK(count == 0);
+    CHECK(mock().opened.empty());
+}
+
+TEST_CASE("emmc list filters block entries and fills only successful reads within capacity",
+          "[hardware][emmc][sysfs]")
+{
+    mock().reset();
+    mock().add("mmcblk9", 0);  // not a symlink
+    mock().add("sda");
+    mock().add("mmcblk0p1");   // no device/cid
+    mock().add("mmcblk0");
+    mock().add("mmcblk2");     // cid exists at stat time but cannot be read
+    mock().add("mmcblk1");
+
+    SECTION("count ignores the input size and does not open attributes")
+    {
+        size_t count = 1;
+        CHECK(mmu_get_emmc_info_list(nullptr, &count) == 0);
+        CHECK(count == 3);
+        CHECK(mock().opened.empty());
+        const std::vector<std::string> expected = {
+            "/sys/class/block/mmcblk0p1/device/cid", "/sys/class/block/mmcblk0/device/cid",
+            "/sys/class/block/mmcblk2/device/cid", "/sys/class/block/mmcblk1/device/cid"
+        };
+        CHECK(mock().checked == expected);
+    }
+    SECTION("fill")
+    {
+        mmu_emmc_info info[3];
+        for (auto& item : info)
+            mmu_emmc_info_init(&item);
+        SECTION("zero capacity")
+        {
+            size_t count = 0;
+            CHECK(mmu_get_emmc_info_list(info, &count) == 0);
+            CHECK(count == 0);
+            CHECK(mock().opened.empty());
+            CHECK(text_of(info[0].cid).empty());
+        }
+        SECTION("one slot")
+        {
+            size_t count = 1;
+            CHECK(mmu_get_emmc_info_list(info, &count) == 0);
+            CHECK(count == 1);
+            CHECK(text_of(info[0].cid) == "A_cid");
+            CHECK(text_of(info[1].cid).empty());
+            CHECK(mock().null_returns == 0);
+        }
+        SECTION("a failed read leaves no gap")
+        {
+            size_t count = 3;
+            CHECK(mmu_get_emmc_info_list(info, &count) == 0);
+            CHECK(count == 2);
+            CHECK(text_of(info[0].cid) == "A_cid");
+            CHECK(text_of(info[1].cid) == "B_cid");
+            CHECK(text_of(info[2].cid).empty());
+            CHECK(mock().null_returns == 1);
+        }
+        for (auto& item : info)
+            mmu_emmc_info_uninit(&item);
+    }
+    CHECK(mock().closes == 1);
 }
 
 //-----------------------------------------------------------------------------

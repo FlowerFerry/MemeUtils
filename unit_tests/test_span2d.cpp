@@ -268,3 +268,23 @@ TEST_CASE("span2d at() returns int64_t values around 2^53 exactly in x_major", "
     CHECK(s.at(1, 0) == 9007199254740997LL);
     CHECK(s.at(1, 1) == 9007199254740999LL);
 }
+
+TEST_CASE("span2d clamps scaled samples after adding the offset", "[span2d]") {
+    const int8_t samples[] = {-100, -3, 70, 100};
+    span2d<const int8_t> s({samples, 4}, 2, 2);
+    s.set_coefficient(1.5);
+    s.set_offset(1);
+    CHECK(s.at(0, 0) == INT8_MIN);
+    CHECK(s.at(1, 0) == -3); // -3.5 truncates towards zero
+    CHECK(s.at(0, 1) == 106);
+    CHECK(s.at(1, 1) == INT8_MAX);
+
+    const uint8_t positive[] = {1, 200};
+    span2d<const uint8_t> u({positive, 2}, 2, 1);
+    u.set_coefficient(-2);
+    u.set_offset(5);
+    CHECK(u.at(0, 0) == 3);
+    CHECK(u.at(1, 0) == 0);
+    u.set_coefficient(2);
+    CHECK(u.at(1, 0) == UINT8_MAX);
+}

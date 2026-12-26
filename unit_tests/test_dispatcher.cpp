@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mmutilspp/thrd/dispatcher.hpp>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <set>
@@ -7,10 +8,43 @@
 #include <chrono>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
 using mmupp::thrd::dispatcher;
+
+TEST_CASE("dispatcher try_submit transfers move-only tasks from concurrent producers exactly once", "[dispatcher]") {
+    constexpr int producers = 4;
+    constexpr int batch = 32;
+    std::mutex mutex;
+    std::vector<int> received;
+    dispatcher<std::unique_ptr<int>> d(3, [&](std::unique_ptr<int>&& item) {
+        std::lock_guard<std::mutex> lock(mutex);
+        received.push_back(item ? *item : -1);
+    });
+
+    std::vector<std::future<bool>> results;
+    for (int p = 0; p < producers; ++p) {
+        results.emplace_back(std::async(std::launch::async, [&, p] {
+            for (int i = 0; i < batch; ++i) {
+                auto item = std::make_unique<int>(batch * p + i);
+                if (!d.try_submit(std::move(item)) || item)
+                    return false;
+            }
+            return true;
+        }));
+    }
+    for (auto& result : results)
+        REQUIRE(result.get());
+    d.wait_for_tasks();
+
+    std::vector<int> expected(producers * batch);
+    std::iota(expected.begin(), expected.end(), 0);
+    std::lock_guard<std::mutex> lock(mutex);
+    std::sort(received.begin(), received.end());
+    CHECK(received == expected);
+}
 
 TEST_CASE("dispatcher single thread processes all submitted items", "[dispatcher]") {
     std::atomic<int> count{0};

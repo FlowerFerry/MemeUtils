@@ -144,16 +144,11 @@ inline int mmu_file_compare_by_mmap(FILE* _fp1, FILE* _fp2)
         return 1;
 
     do {
-        mmint_t offset = 0;
-        mmint_t block_size = 1024 * 1024;
-        mmint_t prelen = 1024 * 1024;
-
-        if (len1 <= prelen)
-            prelen = len1;
-
-        len1 -= prelen;
-        offset = len1;
-        block_size = prelen;
+        // Map the partial tail first so every view starts on a 1 MiB boundary.
+        const mmint_t chunk = 1024 * 1024;
+        const mmint_t offset = ((len1 - 1) / chunk) * chunk;
+        const mmint_t block_size = len1 - offset;
+        len1 = offset;
 
         map1 = CreateFileMapping(h1, NULL, PAGE_READONLY, 0, 0, NULL);
         if (!map1)
@@ -220,16 +215,11 @@ inline int mmu_file_compare_by_mmap(FILE* _fp1, FILE* _fp2)
         return 1;
 
     do {
-        mmint_t offset = 0;
-        mmint_t block_size = 1024 * 1024;
-        mmint_t prelen = 1024 * 1024;
-
-        if (len1 <= prelen)
-            prelen = len1;
-
-        len1 -= prelen;
-        offset = len1;
-        block_size = prelen;
+        // mmap requires a page-aligned offset, including for a partial tail.
+        const mmint_t chunk = 1024 * 1024;
+        const mmint_t offset = ((len1 - 1) / chunk) * chunk;
+        const mmint_t block_size = len1 - offset;
+        len1 = offset;
 
         map1 = mmap(NULL, block_size, PROT_READ, MAP_SHARED, fd1, offset);
         if (map1 == MAP_FAILED)

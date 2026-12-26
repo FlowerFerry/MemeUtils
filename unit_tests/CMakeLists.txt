@@ -96,6 +96,10 @@ set(SOURCES
     test_value_range_macro.cpp
     test_emmc.cpp
     test_emmc_sysfs.cpp
+    test_serial_number.cpp
+    test_file_compare.cpp
+    test_net_address.cpp
+    test_net_cmsghdr.cpp
     test_log_level.cpp
     test_future_watcher.cpp
     test_dispatcher.cpp
@@ -110,6 +114,7 @@ set(SOURCES
     test_yyjson_number.cpp
     test_rapidjson_to_yyjson.cpp
     test_rec_dir_path.cpp
+    test_include_mmutils.c
     test_include_span2d.cpp
     test_include_dispatcher.cpp
     test_include_yyjson_number.cpp
@@ -117,10 +122,31 @@ set(SOURCES
 )
 
 if(WIN32)
-    # Windows-only tests: runs against the Win32 fallback path with mocks for the
-    # Win32/mego lookup functions.  The file also guards its body with
-    # #if defined(_WIN32) so non-Windows builds stay unaffected.
-    list(APPEND SOURCES test_rec_dir_path_win.cpp)
+    list(APPEND SOURCES test_rec_dir_path_win.cpp test_firewall.cpp)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../include/mmutils/sync/os/windows/process_mutex.h")
+        list(APPEND SOURCES test_process_mutex.cpp)
+    endif()
+endif()
+
+# Some checkouts include the in-progress translation API. Its file loaders
+# are still declarations, but the string and fallback logic can run now.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../include/mmutilspp/locale/translation.h")
+    # Some versions of MemeString's synchronized.h do not compile with Clang.
+    include(CheckIncludeFileCXX)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/deps/MemeString/include")
+    check_include_file_cxx("megopp/thrd/synchronized.h" MEMEUTILS_HAVE_SYNCHRONIZED)
+    cmake_pop_check_state()
+    if(MEMEUTILS_HAVE_SYNCHRONIZED)
+        list(APPEND SOURCES test_translation.cpp)
+        option(MEMEUTILS_TEST_MO_LOADER "Build cases requiring load_from_mo_file definitions" OFF)
+        if(MEMEUTILS_TEST_MO_LOADER)
+            set_source_files_properties(test_translation.cpp PROPERTIES COMPILE_DEFINITIONS MEMEUTILS_TEST_MO_LOADER)
+        endif()
+    else()
+        message(WARNING "Skipping translation tests because megopp/thrd/synchronized.h did not compile")
+    endif()
 endif()
 
 add_executable(${PROJECT_NAME} ${SOURCES})
@@ -139,6 +165,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 )
 
 if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
     # <dirent.h> shim for test_emmc_sysfs.cpp, which compiles the Linux-only
     # emmc.h sysfs branch on Windows against a fake sysfs provider.
     target_include_directories(${PROJECT_NAME} PRIVATE

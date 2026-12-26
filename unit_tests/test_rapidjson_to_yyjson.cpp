@@ -3,12 +3,13 @@
 #include <mmutilspp/openext/rapidjson/to_yyjson_val.h>
 #include <yyjson.h>
 #include <rapidjson/document.h>
+#include <cstring>
 #include <string>
 
 // RAII wrapper for yyjson_mut_doc.
 struct mut_doc_guard {
     yyjson_mut_doc* doc;
-    mut_doc_guard() : doc(yyjson_mut_doc_new(nullptr)) {}
+    explicit mut_doc_guard(const yyjson_alc* alc = nullptr) : doc(yyjson_mut_doc_new(alc)) {}
     ~mut_doc_guard() { if (doc) yyjson_mut_doc_free(doc); }
 };
 
@@ -124,6 +125,39 @@ TEST_CASE("to_yyjson_val converts non-ASCII strings", "[to_yyjson]") {
 TEST_CASE("to_yyjson_val converts empty array and object", "[to_yyjson]") {
     CHECK(round_trip("[]") == "[]");
     CHECK(round_trip("{}") == "{}");
+}
+
+TEST_CASE("to_yyjson_val copies object keys and values including embedded NULs", "[to_yyjson]") {
+    char input[] = R"({"a\u0000b":"x\u0000y"})";
+    rapidjson::Document src;
+    src.ParseInsitu(input);
+    REQUIRE_FALSE(src.HasParseError());
+    mut_doc_guard g;
+    auto* object = to_yyjson_val(g.doc, src);
+    REQUIRE(yyjson_mut_is_obj(object));
+
+    // In-situ parsing borrows the input. Changing it must not affect the copy.
+    std::memset(input, '!', sizeof(input));
+    CHECK(yyjson_mut_obj_get(object, "a") == nullptr);
+    auto* value = yyjson_mut_obj_getn(object, "a\0b", 3);
+    REQUIRE(yyjson_mut_is_str(value));
+    CHECK(std::string(yyjson_mut_get_str(value), yyjson_mut_get_len(value)) == std::string("x\0y", 3));
+}
+
+TEST_CASE("to_yyjson_val propagates nested allocation failure", "[to_yyjson]") {
+    unsigned char pool[8192];
+    yyjson_alc alc{};
+    REQUIRE(yyjson_alc_pool_init(&alc, pool, sizeof(pool)));
+    mut_doc_guard g(&alc);
+    REQUIRE(g.doc);
+
+    rapidjson::Document src;
+    src.Parse(R"([{"key":"small"}])");
+    REQUIRE_FALSE(src.HasParseError());
+    REQUIRE(to_yyjson_val(g.doc, src) != nullptr);
+    const std::string large(sizeof(pool) * 2, 'x');
+    src[0]["key"].SetString(large.c_str(), src.GetAllocator());
+    CHECK(to_yyjson_val(g.doc, src) == nullptr);
 }
 
 TEST_CASE("to_yyjson_val converts flat array", "[to_yyjson]") {
