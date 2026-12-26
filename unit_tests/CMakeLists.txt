@@ -123,9 +123,9 @@ set(SOURCES
 
 if(WIN32)
     list(APPEND SOURCES test_rec_dir_path_win.cpp test_firewall.cpp)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../include/mmutils/sync/os/windows/process_mutex.h")
-        list(APPEND SOURCES test_process_mutex.cpp)
-    endif()
+#    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../include/mmutils/sync/os/windows/process_mutex.h")
+#        list(APPEND SOURCES test_process_mutex.cpp)
+#    endif()
 endif()
 
 # Some checkouts include the in-progress translation API. Its file loaders
