@@ -26,6 +26,20 @@
 namespace mmupp {
 namespace net {
 
+    namespace detail {
+
+        inline ::in6_addr ipv4_mapped_ipv6(const ::in_addr& v4) noexcept
+        {
+            // ::ffff:a.b.c.d uses the four bytes already in network order.
+            static_assert(sizeof(v4.s_addr) == 4);
+            ::in6_addr mapped{};
+            mapped.s6_addr[10] = mapped.s6_addr[11] = 0xff;
+            std::memcpy(mapped.s6_addr + 12, &v4.s_addr, sizeof(v4.s_addr));
+            return mapped;
+        }
+
+    } // namespace detail
+
     //! @deprecated This struct is deprecated
     struct in04_addr
     {
@@ -67,24 +81,7 @@ namespace net {
             }
             else if constexpr (std::is_same_v<T, ::in6_addr>)
             {
-                // Represent the IPv4 endpoint as an IPv4-mapped IPv6 address
-                // (::ffff:a.b.c.d).  A zeroed address is returned only when the
-                // conversion fails, so the caller can tell the two cases apart.
-                const std::string text = to<std::string>();
-                if (text.empty())
-                {
-                    return ::in6_addr{};
-                }
-
-                const std::string mapped = "::ffff:" + text;
-
-                ::in6_addr addr;
-                if (inet_pton(AF_INET6, mapped.c_str(), &addr) != 1)
-                {
-                    return ::in6_addr{};
-                }
-
-                return addr;
+                return detail::ipv4_mapped_ipv6(addr_);
             }
             else if constexpr (std::is_same_v<T, std::string>)
             {
@@ -335,23 +332,7 @@ namespace net {
                 }
                 else if (family_ == AF_INET)
                 {
-                    // Represent the IPv4 endpoint as an IPv4-mapped IPv6 address
-                    // (::ffff:a.b.c.d).  Zero is returned only on failure.
-                    const std::string text = to<std::string>();
-                    if (text.empty())
-                    {
-                        return ::in6_addr{};
-                    }
-
-                    const std::string mapped = "::ffff:" + text;
-
-                    ::in6_addr addr;
-                    if (inet_pton(AF_INET6, mapped.c_str(), &addr) != 1)
-                    {
-                        return ::in6_addr{};
-                    }
-
-                    return addr;
+                    return detail::ipv4_mapped_ipv6(in04_);
                 }
                 return ::in6_addr{};
             }

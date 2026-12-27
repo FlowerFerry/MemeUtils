@@ -44,6 +44,43 @@ TEST_CASE("runtime vector with empty configs returns empty result", "[exprtk_ext
     CHECK(r.empty());
 }
 
+TEST_CASE("sparse calls retain views into the first matching config and formula", "[exprtk_extract]")
+{
+    const std::string name = "getValue";
+    std::vector<func_id_config> cfgs(64, {"unused", 0});
+    cfgs.push_back({name, 1});
+    cfgs.push_back({"getValue", 0});
+
+    std::string formula;
+    for (int i = 0; i < 128; ++i)
+        formula += "x + getValue + ";
+    formula += "('skip', 'also_skip') + getValue /* ( */ ('first', 'wanted')";
+
+    auto r = extract_formula_ids(formula, cfgs);
+    REQUIRE(r.size() == 1);
+    CHECK(r[0].func_name == name);
+    CHECK(r[0].func_name.data() == name.data());
+    CHECK(r[0].id == "wanted");
+    CHECK(r[0].id.data() == formula.data() + formula.find("wanted"));
+}
+
+TEST_CASE("repeated calls keep the first config without leaking into other frames", "[exprtk_extract]")
+{
+    const std::string name = "getValue";
+    const std::vector<func_id_config> cfgs{
+        {{}, 0}, {"f", 0}, {"getOther", 0}, {"getVaLue", 0}, {name, 1}, {"getValue", 0}};
+    auto r = extract_formula_ids(
+        "getValue(0,'a') + x + getValue(1,'b') + ('c','d') + unknown(2,'e')"
+        " + getValue(f('inner'),'outer')", cfgs);
+
+    REQUIRE(r.size() == 4);
+    CHECK(r[0].id == "a");
+    CHECK(r[1].id == "b");
+    CHECK(r[1].func_name.data() == name.data());
+    CHECK(r[2].id == "inner");
+    CHECK(r[3].id == "outer");
+}
+
 TEST_CASE("single call extracts id and func_name", "[exprtk_extract]")
 {
     auto r = extract_formula_ids(
@@ -448,6 +485,20 @@ TEST_CASE("multiple configs: later config does not re-match an already-consumed 
 }
 
 // ── Nested configured functions ───────────────────────────────────────────────
+
+TEST_CASE("nested calls skip comments before the opening paren and keep argument boundaries", "[exprtk_extract]")
+{
+    auto r = extract_formula_ids(
+        "outer # (ignored)\n"
+        " (wrap /* , */ (x, inner // ('ignored')\n"
+        " ('inside')), 'outside')",
+        func_id_config{"outer", 1},
+        func_id_config{"inner", 0});
+
+    REQUIRE(r.size() == 2);
+    CHECK(r[0].id == "inside");
+    CHECK(r[1].id == "outside");
+}
 
 TEST_CASE("configured call nested inside another configured call: both extracted in source order", "[exprtk_extract]")
 {

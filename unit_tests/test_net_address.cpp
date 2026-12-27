@@ -112,6 +112,22 @@ TEST_CASE("IPv4 to IPv6 mapping includes the ffff prefix even for 0.0.0.0", "[ne
     }
 }
 
+TEST_CASE("native IPv4 mapping matches the system parser for each address bit", "[net][in_addr]") {
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        CAPTURE(bit);
+        ::in_addr raw{};
+        raw.s_addr = htonl(1u << bit);
+        const in04_addr v4(raw);
+        const ip_address ip(raw);
+        const std::string text = "::ffff:" + v4.to<std::string>();
+        ::in6_addr expected{};
+        REQUIRE(inet_pton(AF_INET6, text.c_str(), &expected) == 1);
+        for (const auto& mapped : {v4.to<::in6_addr>(), ip.to<::in6_addr>()}) {
+            CHECK(std::memcmp(mapped.s6_addr, expected.s6_addr, sizeof(expected.s6_addr)) == 0);
+        }
+    }
+}
+
 TEST_CASE("IPv6 round trips through native and string forms without an IPv4 alias", "[net][in_addr]") {
     const auto v6 = in06_addr::from(memepp::string("2001:db8::42"));
     const auto raw = v6.to<::in6_addr>();

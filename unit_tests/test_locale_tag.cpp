@@ -62,7 +62,7 @@ TEST_CASE("simple_tag parse lang-Script only (no region)", "[locale][tag]") {
     CHECK(tag.region().size() == 0);
 }
 
-TEST_CASE("simple_tag lang-REGION without script: region is captured at part_index==1", "[locale][tag]") {
+TEST_CASE("simple_tag parses lang-REGION without a script", "[locale][tag]") {
     auto tag = parse("en-US");
     REQUIRE(tag.valid());
     CHECK(to_str(tag.language()) == "en");
@@ -258,15 +258,15 @@ TEST_CASE("simple_tag parse 3-digit numeric region", "[locale][tag][region]") {
     CHECK(to_str(tag.region()) == "419");
 }
 
-TEST_CASE("simple_tag parse region after script with numeric code", "[locale][tag][region]") {
+TEST_CASE("simple_tag parses numeric regions with and without a script", "[locale][tag][region]") {
     auto tag = parse("es-419");
     REQUIRE(tag.valid());
     CHECK(to_str(tag.region()) == "419");
+    CHECK(parse("es-Latn-419") == simple_tag("es", "Latn", "419"));
 }
 
 TEST_CASE("simple_tag invalid middle part is skipped, region still parsed", "[locale][tag][region]") {
     // "Hansx" is 5 chars: neither script (4 alpha) nor region (2 alpha/3 digit).
-    // Parsing continues to part_index==1... region at part 2 position.
     auto tag = parse("en-Hansx-US");
     REQUIRE(tag.valid());
     CHECK(to_str(tag.language()) == "en");
@@ -278,6 +278,17 @@ TEST_CASE("simple_tag duplicate region keeps the first", "[locale][tag][region]"
     auto tag = parse("en-US-GB");
     REQUIRE(tag.valid());
     CHECK(to_str(tag.region()) == "US");
+}
+
+TEST_CASE("simple_tag ignores all parts after the first valid region", "[locale][tag][region]") {
+    CHECK(parse("en_us-Latn-GB") == simple_tag("en", "", "US"));
+    CHECK(parse("zh__hAnS-xx1_419-Hant-CN") == simple_tag("zh", "Hans", "419"));
+}
+
+TEST_CASE("simple_tag honors view boundaries and embedded nulls", "[locale][tag]") {
+    const char input[] = { 'e', 'n', '-', 'U', '\0', '-', 'c', 'a' };
+    CHECK(simple_tag::parse_from(memepp::string_view(input, 2)) == simple_tag("en"));
+    CHECK(simple_tag::parse_from(memepp::string_view(input, sizeof(input))) == simple_tag("en", "", "CA"));
 }
 
 TEST_CASE("simple_tag trailing separator does not invalidate tag", "[locale][tag][region]") {

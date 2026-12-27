@@ -6,8 +6,8 @@
 // Scans a formula for calls to specified functions and extracts the value of
 // a nominated argument (which must be a single-quoted string literal) as an ID.
 //
-// Does NOT depend on exprtk.hpp. Implements its own lightweight forward-only
-// lexer that correctly skips // line comments, # line comments, /* block
+// Does NOT depend on exprtk.hpp. Uses the shared formula
+// scanner that correctly skips // line comments, # line comments, /* block
 // comments */, single-quoted string literals (with \\ escapes), and all other
 // tokens irrelevant to ID extraction.
 //
@@ -58,56 +58,6 @@ struct formula_id_result
 // ─────────────────────────────────────────────────────────────────────────────
 namespace detail {
 
-enum class tok_type : unsigned char
-{
-    symbol,
-    string_lit,
-    lparen,
-    rparen,
-    comma,
-    eof,
-    other
-};
-
-struct tok
-{
-    tok_type         type;
-    std::string_view value;
-};
-
-/// Tokenising scanner built on top of pos_scanner.
-/// Produces a stream of tok values via next().
-class scanner
-{
-public:
-    explicit scanner(std::string_view input) noexcept
-        : sc_(input)
-    {}
-
-    tok next() noexcept
-    {
-        sc_.skip_noise();
-
-        if (sc_.at_end())
-            return {tok_type::eof, {}};
-
-        const char c = sc_.peek();
-
-        if (c == '(') { std::size_t p = sc_.pos(); sc_.advance(); return {tok_type::lparen, sc_.input().substr(p, 1)}; }
-        if (c == ')') { std::size_t p = sc_.pos(); sc_.advance(); return {tok_type::rparen, sc_.input().substr(p, 1)}; }
-        if (c == ',') { std::size_t p = sc_.pos(); sc_.advance(); return {tok_type::comma,  sc_.input().substr(p, 1)}; }
-
-        if (c == '\'')                        return {tok_type::string_lit, sc_.read_string()};
-        if (pos_scanner::is_ident_start(c))   return {tok_type::symbol,     sc_.read_symbol()};
-
-        std::size_t p = sc_.pos(); sc_.advance();
-        return {tok_type::other, sc_.input().substr(p, 1)};
-    }
-
-private:
-    pos_scanner sc_;
-};
-
 // Core extraction logic operating on a plain C array of configs so that it can
 // live in the .h without being a template (avoids code bloat for every
 // param-pack size).
@@ -123,94 +73,75 @@ inline std::vector<formula_id_result> do_extract(
     {
         const func_id_config* config;
         std::size_t           current_arg;
-        bool                  first_of_arg;
-        bool                  captured;
+        bool                  first_of_arg; // Only the first token can match, once per argument.
     };
 
     std::vector<formula_id_result> results;
     std::vector<call_frame>        stack;
-    scanner sc{formula};
-
-    // A configured function name waiting to see whether '(' follows.
-    const func_id_config* pending = nullptr;
+    pos_scanner sc{formula};
 
     for (;;)
     {
-        tok t = sc.next();
-        if (t.type == tok_type::eof) break;
+        sc.skip_noise();
+        if (sc.at_end()) break;
 
-        if (pending != nullptr)
-        {
-            if (t.type == tok_type::lparen)
-            {
-                stack.push_back({pending, 0, true, false});
-                pending = nullptr;
-                continue;
-            }
-            pending = nullptr;
-            // Not a call — process the token normally below.
-        }
-
-        switch (t.type)
-        {
-        case tok_type::symbol:
+        const char c = sc.peek();
+        if (c == '(' || pos_scanner::is_ident_start(c))
         {
             if (!stack.empty())
                 stack.back().first_of_arg = false;
 
             const func_id_config* matched = nullptr;
-            for (std::size_t i = 0; i < config_count; ++i)
+            if (c != '(')
             {
-                if (configs[i].func_name == t.value)
+                const auto name = sc.read_symbol();
+                sc.skip_noise();
+                if (sc.peek() != '(') continue;
+
+                // Names often share a prefix or suffix. Reject mismatches
+                // cheaply, then compare the entire name in config order.
+                const auto middle = name.size() / 2; // read_symbol consumed at least one byte
+                for (std::size_t i = 0; i < config_count; ++i)
                 {
-                    matched = &configs[i];
-                    break;
+                    const auto candidate = configs[i].func_name;
+                    if (candidate.size() == name.size() &&
+                        candidate[middle] == name[middle] && candidate == name)
+                    {
+                        matched = &configs[i];
+                        break;
+                    }
                 }
             }
-            pending = matched;
-            break;
+            sc.advance(); // opening parenthesis
+            stack.push_back({matched, 0, true});
+            continue;
         }
 
-        case tok_type::lparen:
-            if (!stack.empty())
-                stack.back().first_of_arg = false;
-            stack.push_back({nullptr, 0, false, false});
-            break;
-
-        case tok_type::rparen:
-            if (!stack.empty())
-                stack.pop_back();
-            break;
-
-        case tok_type::comma:
-            if (!stack.empty() && stack.back().config != nullptr)
-            {
-                ++stack.back().current_arg;
-                stack.back().first_of_arg = true;
-            }
-            break;
-
-        case tok_type::string_lit:
+        if (c == '\'')
+        {
+            const auto literal = sc.read_string();
             if (!stack.empty())
             {
                 call_frame& f = stack.back();
-                if (f.config != nullptr
-                    && !f.captured
-                    && f.first_of_arg
-                    && f.current_arg == f.config->param_index)
-                {
-                    results.push_back({f.config->func_name, t.value});
-                    f.captured = true;
-                }
+                if (f.config != nullptr && f.first_of_arg &&
+                    f.current_arg == f.config->param_index)
+                    results.push_back({f.config->func_name, literal});
                 f.first_of_arg = false;
             }
-            break;
-
-        default:
-            if (!stack.empty())
-                stack.back().first_of_arg = false;
-            break;
+            continue;
         }
+
+        sc.advance();
+        if (stack.empty()) continue;
+        if (c == ')')
+            stack.pop_back();
+        else if (c == ',')
+        {
+            ++stack.back().current_arg;
+            stack.back().first_of_arg = true;
+        }
+        else
+            stack.back().first_of_arg = false;
     }
 
     return results;

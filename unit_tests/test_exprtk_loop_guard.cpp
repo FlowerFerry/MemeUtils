@@ -1,7 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mmutilspp/openext/exprtk/loop_guard.h>
+#include <algorithm>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using mmupp::openext::exprtk::guard_formula_loops;
 using mmupp::openext::exprtk::loop_guard_result;
@@ -34,6 +37,49 @@ TEST_CASE("loop_count 0 means no guard variables needed", "[loop_guard]")
     auto r = guard_formula_loops("x := 42;");
     CHECK(r.loop_count == 0);
     CHECK(!contains(r.formula, "mmutils_loop_guard_"));
+}
+
+TEST_CASE("guard declarations and conditions stay in sync across digit boundaries", "[loop_guard]")
+{
+    const auto limit = (std::numeric_limits<std::size_t>::max)();
+    std::string input, declarations, body;
+    for (int i = 0; i < 101; ++i) {
+        input += "while(x){x:=x+1;}";
+        const std::string var = "mmutils_loop_guard_" + std::to_string(i) + "__";
+        declarations += "var " + var + " := 0; ";
+        body += "while(((" + var + " := " + var + " + 1) <= "
+              + std::to_string(limit) + ") and (x)){x:=x+1;}";
+    }
+    const auto r = guard_formula_loops(input, limit);
+    CHECK(r.loop_count == 101);
+    CHECK(r.formula == declarations + body);
+}
+
+TEST_CASE("nested guard edits preserve original bytes and declaration order", "[loop_guard]")
+{
+    const auto r = guard_formula_loops("repeat { while(x){} } until(y)", 0);
+    CHECK(r.loop_count == 2);
+    CHECK(r.formula ==
+        "var mmutils_loop_guard_0__ := 0; var mmutils_loop_guard_1__ := 0; "
+        "repeat { while(((mmutils_loop_guard_1__ := mmutils_loop_guard_1__ + 1) <= 0) and (x)){} } "
+        "until((y) or ((mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) >= 0))");
+}
+
+TEST_CASE("coincident guard offsets match repeated insertion even with embedded NULs", "[loop_guard]")
+{
+    const std::string input("a\0while()b", 10);
+    struct edit { std::size_t offset; std::string text; };
+    std::vector<edit> edits{
+        {8, "((mmutils_loop_guard_0__ := mmutils_loop_guard_0__ + 1) <= 7) and ("},
+        {8, ")"},
+        {0, "var mmutils_loop_guard_0__ := 0; "}};
+    // Reproduce the old insertion order without assuming sort stability.
+    std::sort(edits.begin(), edits.end(),
+              [](const edit& a, const edit& b) { return a.offset > b.offset; });
+    std::string expected = input;
+    for (const auto& edit : edits)
+        expected.insert(edit.offset, edit.text);
+    CHECK(guard_formula_loops(input, 7).formula == expected);
 }
 
 // ── while ────────────────────────────────────────────────────────────────────

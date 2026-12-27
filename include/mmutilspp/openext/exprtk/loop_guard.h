@@ -7,8 +7,8 @@
 // formula string so that each loop terminates after at most `max_iterations`
 // iterations, preventing user-supplied formulas from containing infinite loops.
 //
-// Does NOT depend on exprtk.hpp.  Uses the same lightweight lexer approach as
-// extract.h: a single forward-scan that correctly skips
+// Does NOT depend on exprtk.hpp. Uses the same scanner as extract.h
+// to skip
 //   - `//` and `#` single-line comments
 //   - `/* ... */` block comments
 //   - single-quoted string literals (with backslash-escape sequences)
@@ -56,9 +56,13 @@ struct loop_guard_result
                               ///< prepended to the formula.
 };
 
+namespace detail {
+inline constexpr char guard_prefix[] = "mmutils_loop_guard_";
+}
+
 inline std::string guard_var_name_prefix()
 {
-    return "mmutils_loop_guard_";
+    return detail::guard_prefix;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -66,35 +70,77 @@ inline std::string guard_var_name_prefix()
 // ─────────────────────────────────────────────────────────────────────────────
 namespace detail {
 
-/// A text splice: insert `text` immediately before position `offset` in the
-/// original formula.  Multiple splices are applied right-to-left so that
-/// earlier offsets remain valid.
+// Each edit refers to the original formula and, for a guard check, to
+// the name in the declaration block. Offsets survive preamble reallocation.
+enum class edit_kind { declarations, regular, empty_for, until, open, close };
+
 struct splice
 {
     std::size_t offset;
-    std::string text;
+    edit_kind kind;
+    unsigned name_size = 0; // Fixed prefix, decimal loop index and two underscores.
+    std::size_t name_pos = 0;
 };
 
-
-// Build the guard variable name for the N-th loop (0-based).
-inline std::string guard_var_name(std::size_t n)
+// Use the same fragments for sizing and writing. No edit owns a string.
+template <typename Emit>
+inline void emit_splice(const splice& edit, std::string_view preamble,
+                        std::string_view limit, Emit emit)
 {
-    return guard_var_name_prefix() + std::to_string(n) + "__";
+    switch (edit.kind)
+    {
+    case edit_kind::declarations: emit(preamble); return;
+    case edit_kind::open:  emit("("); return;
+    case edit_kind::close: emit(")"); return;
+    default: break;
+    }
+
+    const auto name = preamble.substr(edit.name_pos, edit.name_size);
+    const bool until = edit.kind == edit_kind::until;
+    emit(until ? ") or ((" : (edit.kind == edit_kind::empty_for ? " (" : "(("));
+    emit(name);
+    emit(" := ");
+    emit(name);
+    emit(until ? " + 1) >= " : " + 1) <= ");
+    emit(limit);
+    if (until) emit(")");
+    else if (edit.kind == edit_kind::regular) emit(") and (");
 }
 
-// Apply a sorted-ascending list of splices to `original`, producing a new
-// string.  Splices must not overlap.  Applied right-to-left so that earlier
-// offsets are unaffected by insertions at later positions.
-inline std::string apply_splices(std::string_view                  original,
-                                 std::vector<splice>&              splices)
+// Emit each original interval and each insertion once. Keep the old descending
+// sort and walk it backwards: successive inserts at the same offset used to
+// put the last insertion first (e.g. an empty while condition).
+inline std::string apply_splices(std::string_view original, std::vector<splice>& splices,
+                                 std::string_view preamble, std::string_view limit)
 {
-    // Sort descending by offset so we apply from right to left.
+    if (splices.empty())
+        return std::string(original);
+
     std::sort(splices.begin(), splices.end(),
               [](const splice& a, const splice& b){ return a.offset > b.offset; });
 
-    std::string result(original);
+    std::string result;
+    std::size_t length = original.size();
+    auto count = [&](std::string_view piece) {
+        // Let reserve report an impossible length just as string::insert did.
+        if (length > result.max_size() - piece.size())
+            length = std::string::npos;
+        else
+            length += piece.size();
+    };
     for (const splice& s : splices)
-        result.insert(s.offset, s.text);
+        emit_splice(s, preamble, limit, count);
+
+    auto write = [&](std::string_view piece) { result.append(piece); };
+    result.reserve(length);
+    std::size_t pos = 0;
+    for (auto it = splices.rbegin(); it != splices.rend(); ++it)
+    {
+        result.append(original.substr(pos, it->offset - pos));
+        emit_splice(*it, preamble, limit, write);
+        pos = it->offset;
+    }
+    result.append(original.substr(pos));
     return result;
 }
 
@@ -103,153 +149,91 @@ inline loop_guard_result do_guard(std::string_view formula,
                                   std::size_t      max_iterations)
 {
     std::vector<splice> splices;
-    std::size_t         loop_count = 0;
-
+    std::size_t loop_count = 0;
+    std::string preamble;
+    std::string limit;
     pos_scanner sc{formula};
 
-    while (!sc.at_end())
+    for (;;)
     {
         sc.skip_noise();
         if (sc.at_end()) break;
-
-        char c = sc.peek();
-
-        // Skip single-quoted string literals atomically.
-        if (c == '\'') { sc.skip_string(); continue; }
-
-        // Only identifiers can be loop keywords.
-        if (!( (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ))
+        if (sc.peek() == '\'') { sc.skip_string(); continue; }
+        if (!pos_scanner::is_ident_start(sc.peek()))
         {
             sc.advance();
             continue;
         }
 
-        std::size_t      sym_start = sc.pos();
-        std::string_view sym       = sc.read_symbol();
-        (void)sym_start;
-
-        const std::string gvar  = guard_var_name(loop_count);
-        const std::string max_s = std::to_string(max_iterations);
-
-        // ── while (COND) { body } ────────────────────────────────────────────
-        if (sym == "while")
-        {
-            sc.skip_noise();
-            if (sc.at_end() || sc.peek() != '(') continue;
-
-            std::size_t lparen = sc.pos(); // position of '('
-            sc.advance();                  // consume '('
-
-            std::size_t rparen = sc.find_matching_rparen();
-            if (rparen == std::string_view::npos) continue;
-
-            // Insert after '(': ((mmutils_loop_guard_N__ := ... + 1) <= MAX) and (
-            splices.push_back({lparen + 1,
-                "((" + gvar + " := " + gvar + " + 1) <= " + max_s + ") and ("});
-            // Insert before ')': )
-            splices.push_back({rparen, ")"});
-
-            sc.seek(rparen + 1); // advance past ')'
-            ++loop_count;
-            continue;
-        }
-
-        // ── for (INIT; COND; STEP) { body } ─────────────────────────────────
+        // Locate the condition first. Ordinary symbols and incomplete loops
+        // require neither a guard name nor any formatting.
+        const std::string_view sym = sc.read_symbol();
+        edit_kind kind = edit_kind::regular;
+        std::size_t begin, end;
         if (sym == "for")
         {
             sc.skip_noise();
-            if (sc.at_end() || sc.peek() != '(') continue;
+            if (sc.peek() != '(') continue;
+            sc.advance();
+            const auto first = sc.find_semicolon_at_depth0();
+            if (first == std::string_view::npos) continue;
+            sc.seek(first + 1);
+            end = sc.find_semicolon_at_depth0();
+            if (end == std::string_view::npos) continue;
 
-            sc.advance(); // consume '('
-
-            // Find first ';' (end of INIT)
-            std::size_t semi1 = sc.find_semicolon_at_depth0();
-            if (semi1 == std::string_view::npos) continue;
-            sc.seek(semi1 + 1); // position at start of COND
-
-            // Remember where COND starts (after semi1, before any noise)
-            std::size_t cond_start_raw = sc.pos();
-
-            // Find second ';' (end of COND)
-            std::size_t semi2 = sc.find_semicolon_at_depth0();
-            if (semi2 == std::string_view::npos) continue;
-
-            // Check whether the COND section is empty (only whitespace/comments).
-            // Use skip_noise() so comment handling matches the position logic
-            // below and comments are not mistaken for a real condition.
-            pos_scanner cond_sc{formula};
-            cond_sc.seek(cond_start_raw);
-            cond_sc.skip_noise();
-            bool cond_empty = cond_sc.pos() >= semi2;
-
-            if (cond_empty)
+            // Insert an empty condition before its whitespace and comments.
+            // Otherwise leave that prefix outside the guarded expression.
+            pos_scanner cond{formula};
+            cond.seek(first + 1);
+            cond.skip_noise();
+            begin = cond.pos();
+            if (begin >= end)
             {
-                // for (I; ; S) → for (I; (guard := guard + 1) <= MAX; S)
-                splices.push_back({semi1 + 1,
-                    std::string(" (") + gvar + " := " + gvar + " + 1) <= " + max_s});
+                begin = first + 1;
+                kind = edit_kind::empty_for;
             }
-            else
-            {
-                std::size_t cond_start = cond_sc.pos();
-
-                // for (I; COND; S) → for (I; ((guard := guard + 1) <= MAX) and (COND); S)
-                splices.push_back({cond_start,
-                    "((" + gvar + " := " + gvar + " + 1) <= " + max_s + ") and ("});
-                splices.push_back({semi2, ")"});
-            }
-
-            sc.seek(semi2 + 1);
-            ++loop_count;
-            continue;
+            sc.seek(end + 1);
         }
-
-        // ── repeat { body } until (COND) ────────────────────────────────────
-        if (sym == "repeat")
+        else if (sym == "while" || sym == "repeat")
         {
-            // Remember where the body starts (just past `repeat`) so that nested
-            // loops inside the body can be scanned after the until clause is done.
-            std::size_t body_start = sc.pos();
-
-            // Scan forward from current position to find `until` at depth 0.
-            std::size_t until_pos = sc.find_keyword_at_depth0("until");
-            if (until_pos == std::string_view::npos) continue;
-            // sc.pos() is now just past "until"
-
+            const auto body = sc.pos();
+            if (sym == "repeat")
+            {
+                if (sc.find_keyword_at_depth0("until") == std::string_view::npos)
+                    continue;
+                kind = edit_kind::until;
+            }
             sc.skip_noise();
-            if (sc.at_end() || sc.peek() != '(') continue;
+            if (sc.peek() != '(') continue;
+            sc.advance();
+            begin = sc.pos();
+            end = sc.find_matching_rparen();
+            if (end == std::string_view::npos) continue;
 
-            std::size_t lparen = sc.pos(); // position of 'until' '('
-            sc.advance();                  // consume '('
-
-            std::size_t rparen = sc.find_matching_rparen();
-            if (rparen == std::string_view::npos) continue;
-
-            // repeat B until ((C) or ((guard := guard + 1) >= MAX))
-            splices.push_back({lparen + 1, "("});
-            splices.push_back({rparen,
-                ") or ((" + gvar + " := " + gvar + " + 1) >= " + max_s + ")"});
-
-            // Resume at the body instead of past the until clause, so nested loops
-            // are guarded as well.  `until` is then read as a plain identifier.
-            sc.seek(body_start);
-            ++loop_count;
-            continue;
+            // A repeat body may itself contain loops. Revisit it after
+            // assigning the outer guard its number in source order.
+            sc.seek(kind == edit_kind::until ? body : end + 1);
         }
+        else continue;
 
-        // Any other identifier — already consumed, just continue.
+        if (loop_count == 0)
+            limit = std::to_string(max_iterations);
+        preamble.append("var ");
+        const auto name_pos = preamble.size();
+        preamble.append(guard_prefix).append(std::to_string(loop_count++)).append("__");
+        const auto name_size = static_cast<unsigned>(preamble.size() - name_pos);
+        preamble.append(" := 0; ");
+
+        if (kind == edit_kind::until)
+            splices.push_back({begin, edit_kind::open});
+        splices.push_back({kind == edit_kind::until ? end : begin, kind, name_size, name_pos});
+        if (kind == edit_kind::regular)
+            splices.push_back({end, edit_kind::close});
     }
 
-    // Prepend `var mmutils_loop_guard_N__ := 0;` declarations so that the
-    // returned formula is self-contained and requires no symbol_table setup.
     if (loop_count > 0)
-    {
-        std::string preamble;
-        for (std::size_t n = 0; n < loop_count; ++n)
-            preamble += "var " + guard_var_name(n) + " := 0; ";
-        splices.push_back({0, preamble});
-    }
-
-    return {apply_splices(formula, splices), loop_count};
+        splices.push_back({0, edit_kind::declarations});
+    return {apply_splices(formula, splices, preamble, limit), loop_count};
 }
 
 } // namespace detail

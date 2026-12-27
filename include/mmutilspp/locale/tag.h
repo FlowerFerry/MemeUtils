@@ -145,38 +145,34 @@ struct simple_tag
     inline static simple_tag parse_from(const memepp::string_view& _sv)
     {
         simple_tag tag;
-        size_t start = 0;
         const size_t len = _sv.size();
-        size_t part_index = 0;
+        if (len == 0)
+            return tag;
 
+        // Keep the checked first access (including memepp's error state),
+        // then scan the contiguous bytes within the view's explicit bounds.
+        const auto* data = &_sv.at(0);
+        size_t start = 0;
         for (size_t end = 0; end <= len; ++end) {
-            if (end != len && _sv.at(end) != '-' && _sv.at(end) != '_')
+            if (end != len && data[end] != '-' && data[end] != '_')
                 continue;
 
-            const memepp::string_view part = _sv.substr(start, end - start);
+            const memepp::string_view part(data + start, end - start);
             start = end + 1;
 
-            if (part_index == 0) {
-                // Language: 2-3 alpha chars. An invalid language aborts parsing.
+            if (!tag.valid_) {
                 if (!normalize_subtag(subtag_kind::language, part, tag.language_))
                     break;
-                part_index++;
-            } else if (part_index == 1) {
-                // Script (4 alpha) or region (2 alpha / 3 digit).
-                // An invalid part is skipped and parsing continues.
-                if (normalize_subtag(subtag_kind::script, part, tag.script_))
-                    part_index++;
-                else if (normalize_subtag(subtag_kind::region, part, tag.region_))
-                    part_index++;
-            } else if (part_index == 2) {
-                // Region: only when none has been picked up yet.
-                if (tag.region_.empty() &&
-                    normalize_subtag(subtag_kind::region, part, tag.region_))
-                    part_index++;
+                tag.valid_ = true;
+            } else if (tag.script_.empty() &&
+                       normalize_subtag(subtag_kind::script, part, tag.script_)) {
+                continue;
+            } else if (normalize_subtag(subtag_kind::region, part, tag.region_)) {
+                // The first region is final, even when the script was omitted.
+                break;
             }
         }
 
-        tag.valid_ = (part_index > 0);
         return tag;
     }
     
