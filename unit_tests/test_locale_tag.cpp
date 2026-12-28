@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mmutilspp/locale/tag.h>
+#include <memepp/errc.hpp>
 #include <memepp/string_view.hpp>
 #include <string>
 #include <cstring>
@@ -289,6 +290,42 @@ TEST_CASE("simple_tag honors view boundaries and embedded nulls", "[locale][tag]
     const char input[] = { 'e', 'n', '-', 'U', '\0', '-', 'c', 'a' };
     CHECK(simple_tag::parse_from(memepp::string_view(input, 2)) == simple_tag("en"));
     CHECK(simple_tag::parse_from(memepp::string_view(input, sizeof(input))) == simple_tag("en", "", "CA"));
+}
+
+TEST_CASE("simple_tag preserves checked access error semantics", "[locale][tag]") {
+    auto parse_error = [](const memepp::string_view& view) {
+        const auto previous = memepp::get_errc();
+        memepp::set_errc(123);
+        simple_tag::parse_from(view);
+        const auto result = memepp::get_errc();
+        memepp::set_errc(previous);
+        return result;
+    };
+    CHECK(parse_error({}) == 123);
+    CHECK(parse_error(memepp::string_view("en", 0)) == 123);
+    CHECK(parse_error("x") == MGEC__OK);
+    CHECK(parse_error("en-US-trailing") == MGEC__OK);
+}
+
+TEST_CASE("simple_tag skips long and empty segments until a region is found", "[locale][tag]") {
+    std::string text = "ZH__hAnS-";
+    text.append(4098, 'A');
+    CHECK(parse(text.c_str()) == simple_tag("zh", "Hans"));
+    text += "_4a9--419-US";
+    CHECK(parse(text.c_str()) == simple_tag("zh", "Hans", "419"));
+}
+
+TEST_CASE("simple_tag retains valid fields when a constructor argument fails", "[locale][tag][ctor]") {
+    const simple_tag bad_script("EN", "Lat1", "US");
+    CHECK_FALSE(bad_script.valid());
+    CHECK(to_str(bad_script.language()) == "en");
+    CHECK(bad_script.script().empty());
+    CHECK(bad_script.region().empty());
+
+    const simple_tag bad_region("EN", "lATn", "12X");
+    CHECK_FALSE(bad_region.valid());
+    CHECK(to_str(bad_region.script()) == "Latn");
+    CHECK(bad_region.region().empty());
 }
 
 TEST_CASE("simple_tag trailing separator does not invalidate tag", "[locale][tag][region]") {

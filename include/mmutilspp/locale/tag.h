@@ -189,14 +189,13 @@ struct simple_tag
         return !(*this == _other);
     }
 private:
-    static bool is_alpha(const memepp::string_view& _sv) {
-        return !_sv.empty() &&
-            std::all_of(_sv.begin(), _sv.end(), [](unsigned char c){ return std::isalpha(c); });
+    // normalize_subtag validates a nonzero length before either character check.
+    static bool is_alpha(const uint8_t* data, size_t len) {
+        return std::all_of(data, data + len, [](unsigned char c){ return std::isalpha(c); });
     }
 
-    static bool is_digit(const memepp::string_view& _sv) {
-        return !_sv.empty() &&
-            std::all_of(_sv.begin(), _sv.end(), [](unsigned char c){ return std::isdigit(c); });
+    static bool is_digit(const uint8_t* data, size_t len) {
+        return std::all_of(data, data + len, [](unsigned char c){ return std::isdigit(c); });
     }
 
     enum class subtag_kind { language, script, region };
@@ -212,23 +211,24 @@ private:
                                  const memepp::string_view& _part,
                                  subtag& _out)
     {
+        const size_t len = static_cast<size_t>(_part.size());
         switch (_kind) {
         case subtag_kind::language:
-            if (_part.size() < 2 || _part.size() > 3 || !is_alpha(_part))
+            if (len < 2 || len > 3 || !is_alpha(_part.bytes(), len))
                 return false;
             break;
         case subtag_kind::script:
-            if (_part.size() != 4 || !is_alpha(_part))
+            if (len != 4 || !is_alpha(_part.bytes(), len))
                 return false;
             break;
         case subtag_kind::region:
-            if (!((_part.size() == 2 && is_alpha(_part)) ||
-                  (_part.size() == 3 && is_digit(_part))))
+            if (!((len == 2 && is_alpha(_part.bytes(), len)) ||
+                  (len == 3 && is_digit(_part.bytes(), len))))
                 return false;
             break;
         }
 
-        _out = subtag{ _part.bytes(), static_cast<size_t>(_part.size()) };
+        _out = subtag{ _part.bytes(), len };
 
         switch (_kind) {
         case subtag_kind::language:
