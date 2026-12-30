@@ -106,3 +106,37 @@ TEST_CASE_METHOD(file_pair, "mapped comparison handles empty and different sizes
     CHECK(ftell(first.get()) == static_cast<long>(a.size()));
     CHECK(ftell(second.get()) == 0);
 }
+
+TEST_CASE_METHOD(file_pair, "mapped comparison preserves both stream offsets and releases multi-window mappings",
+                 "[file_compare][mmap]")
+{
+    std::string bytes(2 * MiB + 17, '\0');
+    bytes[MiB] = 'x';
+    write(left, bytes);
+    int expected = 1;
+    SECTION("equal windows") {}
+    SECTION("mismatch in the last window visited") {
+        bytes.front() = 'y';
+        expected = 0;
+    }
+    write(right, bytes);
+    {
+        using stream = std::unique_ptr<FILE, decltype(&fclose)>;
+        stream first(mgu_fopen(left.c_str(), -1, "rb", -1), fclose);
+        stream second(mgu_fopen(right.c_str(), -1, "rb", -1), fclose);
+        REQUIRE(first);
+        REQUIRE(second);
+        REQUIRE(fseek(first.get(), 13, SEEK_SET) == 0);
+        REQUIRE(fseek(second.get(), 27, SEEK_SET) == 0);
+        CHECK(mmu_file_compare_by_mmap(first.get(), second.get()) == expected);
+        CHECK(ftell(first.get()) == 13);
+        CHECK(ftell(second.get()) == 27);
+    }
+
+    // Windows refuses to shrink a file while an outstanding mapping protects it.
+    std::error_code ec;
+    fs::resize_file(fs::u8path(left), 0, ec);
+    CHECK_FALSE(ec);
+    fs::resize_file(fs::u8path(right), 0, ec);
+    CHECK_FALSE(ec);
+}

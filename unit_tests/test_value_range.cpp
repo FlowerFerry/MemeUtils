@@ -408,12 +408,64 @@ TEST_CASE("value_range try_add and try_subtract report whether the result is exa
     CHECK(r.min() == imin);
 }
 
+TEST_CASE("signed range addition preserves exact extrema with aliased output", "[value_range]") {
+    using R = value_range<std::int64_t>;
+    const auto low = (std::numeric_limits<std::int64_t>::min)();
+    const auto high = (std::numeric_limits<std::int64_t>::max)();
+    R bounds(low + 1, high - 1);
+    CHECK(try_add(bounds, R(-1, 1), bounds));
+    CHECK(bounds == R(low, high));
+    CHECK_FALSE(try_add(bounds, bounds, bounds));
+    CHECK(bounds == R(low, high));
+    CHECK(R(low, low) + R(high, high) == R(-1, -1));
+}
+
 TEST_CASE("value_range try_multiply tolerates an aliased result", "[value_range]") {
     value_range<int> a(2, 4);
     value_range<int> b(3, 5);
     CHECK(try_multiply(a, b, a));
     CHECK(a.min() == 6);
     CHECK(a.max() == 20);
+}
+
+TEST_CASE("integer product bounds preserve saturation and aliased operands", "[value_range]") {
+    using R = value_range<std::int64_t>;
+    constexpr auto top = (std::numeric_limits<std::int64_t>::max)();
+    R a(0, top / 2 + 1);
+    R b(1, 2);
+    CHECK(a * b == R(0, top));
+    CHECK_FALSE(try_multiply(a, b, b));
+    CHECK(b == R(0, top));
+
+    R square(3037000499LL, 3037000500LL);
+    CHECK_FALSE(try_multiply(square, square, square));
+    CHECK(square == R(9223372030926249001LL, top));
+
+    using U = value_range<std::uint16_t>;
+    U x(255, 257);
+    CHECK(try_multiply(x, U(0, 255), x));
+    CHECK(x == U(0, 65535));
+}
+
+TEST_CASE("integer division selects both extrema before overwriting either input", "[value_range]") {
+    using R = value_range<int>;
+    const auto bottom = (std::numeric_limits<int>::min)();
+    const auto top = (std::numeric_limits<int>::max)();
+    R a(-17, 11);
+    R b(-5, -2);
+    CHECK(try_divide(a, b, b));
+    CHECK(b == R(-5, 8));
+    CHECK(try_divide(a, R(2, 5), a));
+    CHECK(a == R(-8, 5));
+
+    R negative(-9, -2);
+    CHECK(try_divide(negative, negative, negative));
+    CHECK(negative == R(0, 4));
+    R limit(bottom, -7);
+    CHECK_FALSE(try_divide(limit, R(-4, -1), limit));
+    CHECK(limit == R(1, top));
+    CHECK(R(3, 18) / R(-9, -2) == R(-9, 0));
+    CHECK(R(-18, -3) / R(2, 9) == R(-9, 0));
 }
 
 TEST_CASE("value_range try_multiply on double never reports a clamp", "[value_range]") {

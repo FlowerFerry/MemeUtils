@@ -156,14 +156,10 @@ public:
         subtracted(max(), range.min(), hi);
         return value_range<T>(lo, hi);
     }
-    value_range<T> operator*(const value_range<T>& range) const noexcept { 
-        T c[4] = { T(0), T(0), T(0), T(0) };
-        multiplied(min(), range.min(), c[0]);
-        multiplied(max(), range.min(), c[1]);
-        multiplied(min(), range.max(), c[2]);
-        multiplied(max(), range.max(), c[3]);
-        return value_range<T>((std::min)({c[0], c[1], c[2], c[3]}),
-                              (std::max)({c[0], c[1], c[2], c[3]}));
+    value_range<T> operator*(const value_range<T>& range) const noexcept {
+        value_range<T> result;
+        mmupp::numeric::try_multiply(*this, range, result);
+        return result;
     }
     value_range<T> operator/(const value_range<T>& range) const noexcept { 
         value_range<T> result;
@@ -249,6 +245,18 @@ private:
                 }
                 return false;
             }
+        }
+
+        if constexpr (std::is_integral_v<T>) {
+            // The divisor has a fixed sign. It determines the numerator for
+            // each extreme, then the numerator's sign selects the divisor.
+            const T lower = range.min() > T(0) ? min() : max();
+            const T upper = range.min() > T(0) ? max() : min();
+            T lo, hi;
+            bool exact = divided(lower, lower < T(0) ? range.min() : range.max(), lo);
+            exact = divided(upper, upper < T(0) ? range.max() : range.min(), hi) && exact;
+            result = value_range<T>(lo, hi);
+            return exact;
         }
 
         T c0 = T(0);
@@ -384,7 +392,12 @@ private:
                                       : std::numeric_limits<T>::max();
                 return false;
             }
-            out = from_bits(sum);
+            // On two's complement targets the check above proves a + b fits.
+            // No need to reconstruct its sign and magnitude a second time.
+            if constexpr (std::numeric_limits<T>::min() < -std::numeric_limits<T>::max())
+                out = static_cast<T>(a + b);
+            else
+                out = from_bits(sum);
             return true;
         }
     }
@@ -444,15 +457,28 @@ private:
 template <typename T>
 bool try_multiply(const value_range<T>& a, const value_range<T>& b,
                   value_range<T>& result) noexcept {
-    // Every corner is computed before result is assigned, so result may alias a
-    // or b.
+    // Read both operands before writing result, which may alias either one.
     T c[4] = { T(0), T(0), T(0), T(0) };
     bool exact = value_range<T>::multiplied(a.min(), b.min(), c[0]);
+    if constexpr (std::is_integral_v<T>) {
+        // On nonnegative intervals the diagonal bounds every product, so
+        // checking it also detects every possible saturation.
+        if (a.min() >= T(0) && b.min() >= T(0)) {
+            exact = value_range<T>::multiplied(a.max(), b.max(), c[3]) && exact;
+            result = value_range<T>(c[0], c[3]);
+            return exact;
+        }
+    }
     exact = value_range<T>::multiplied(a.max(), b.min(), c[1]) && exact;
     exact = value_range<T>::multiplied(a.min(), b.max(), c[2]) && exact;
     exact = value_range<T>::multiplied(a.max(), b.max(), c[3]) && exact;
-    result = value_range<T>((std::min)({c[0], c[1], c[2], c[3]}),
-                            (std::max)({c[0], c[1], c[2], c[3]}));
+    T lo = c[0];
+    T hi = c[0];
+    for (int i = 1; i < 4; ++i) {
+        lo = (std::min)(lo, c[i]);
+        hi = (std::max)(hi, c[i]);
+    }
+    result = value_range<T>(lo, hi);
     return exact;
 }
 
